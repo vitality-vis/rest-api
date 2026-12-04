@@ -6,6 +6,7 @@ CachedData. Zilliz IO primitives stay in service.zilliz.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -111,6 +112,64 @@ def fingerprints_match(
     if local.get("row_count") != remote.get("row_count"):
         return False
     return True
+
+
+def classify_row_count_change(
+    local_row_count: Any,
+    remote_row_count: Any,
+) -> tuple[bool, Optional[float], Optional[float]]:
+    """Return ``(is_large, delta, relative_change)`` for usable row counts."""
+    try:
+        if isinstance(local_row_count, bool) or isinstance(remote_row_count, bool):
+            raise ValueError
+        local_count = float(local_row_count)
+        remote_count = float(remote_row_count)
+        if not math.isfinite(local_count) or not math.isfinite(remote_count):
+            raise ValueError
+    except (TypeError, ValueError):
+        return False, None, None
+
+    delta = remote_count - local_count
+    relative_change = abs(delta) / abs(local_count) if local_count != 0 else None
+    is_large = abs(delta) >= 1000 or (
+        relative_change is not None and relative_change >= 0.01
+    )
+    return is_large, delta, relative_change
+
+
+def build_cache_mismatch_warning(local_fp: dict, remote_fp: dict) -> str:
+    """Build an ANSI-highlighted warning for a stale local static cache."""
+    is_large, delta, relative_change = classify_row_count_change(
+        local_fp.get("row_count"), remote_fp.get("row_count")
+    )
+    delta_text = "unavailable"
+    if delta is not None:
+        delta_text = f"{delta:+g}"
+        if relative_change is not None:
+            delta_text += f" ({relative_change:.2%} of local)"
+
+    color = "\033[1;31m" if is_large else "\033[1;33m"
+    reset = "\033[0m"
+    title = (
+        "STATIC CACHE MAY BE SIGNIFICANTLY OUT OF DATE"
+        if is_large
+        else "STATIC CACHE FINGERPRINT MISMATCH"
+    )
+    explanation = (
+        "The row-count change exceeds the large-change threshold."
+        if is_large
+        else "This may be a small modification or normal Zilliz stats fluctuation."
+    )
+    separator = "=" * 72
+    return (
+        f"\n{color}{separator}\n{title}\n{explanation}\n"
+        f"local fingerprint: {local_fp}\nremote fingerprint: {remote_fp}\n"
+        f"row delta: {delta_text}\n"
+        "No automatic refresh was performed; continuing with local static cache.\n"
+        "To refresh manually: cd rest-api && "
+        "venv/bin/python script/export_zilliz_static_data.py\n"
+        f"{separator}{reset}"
+    )
 
 
 def get_aggregated_metadata(
@@ -275,22 +334,29 @@ class CachedData:
         local_fp = load_json_file(str(fp_path), None)
         remote_fp = get_collection_fingerprint(embedding_type)
         self.zilliz_ready = remote_fp is not None
-        files_ok = meta_path.is_file() and umap_path.is_file()
+        local_snapshot = self._read_local_snapshot(meta_path, umap_path)
 
-        if files_ok and remote_fp and fingerprints_match(local_fp, remote_fp):
-            logging.info(
-                "Static cache fingerprint matches Zilliz (%s row_count=%s); loading local files",
-                remote_fp.get("collection"),
-                remote_fp.get("row_count"),
-            )
-            self._load_from_disk()
-            self.fingerprint = remote_fp
+        if local_snapshot is not None:
+            if remote_fp and fingerprints_match(local_fp, remote_fp):
+                logging.info(
+                    "Static cache fingerprint matches Zilliz (%s row_count=%s); loading local files",
+                    remote_fp.get("collection"),
+                    remote_fp.get("row_count"),
+                )
+            elif remote_fp:
+                logging.warning(build_cache_mismatch_warning(local_fp or {}, remote_fp))
+            else:
+                logging.warning(
+                    "Zilliz fingerprint unavailable; continuing with local static cache "
+                    "without automatic refresh"
+                )
+            self._load_snapshot(local_snapshot)
+            self.fingerprint = local_fp
             return
 
         if remote_fp:
             logging.info(
-                "Static cache stale or missing (local=%s remote=%s); refreshing from Zilliz",
-                local_fp,
+                "Static cache files missing or unreadable (remote=%s); refreshing from Zilliz",
                 remote_fp,
             )
             try:
@@ -307,15 +373,6 @@ class CachedData:
                     exc_info=True,
                 )
 
-        if files_ok:
-            logging.warning(
-                "Using existing local static cache "
-                "(Zilliz fingerprint unavailable or refresh failed)"
-            )
-            self._load_from_disk()
-            self.fingerprint = local_fp
-            return
-
         logging.warning(
             "No static cache available; /getMetaData and /getUmapPoints may be empty/slow"
         )
@@ -324,15 +381,34 @@ class CachedData:
         self.aggregated_metadata = {}
         self.fingerprint = remote_fp or local_fp
 
-    def _load_from_disk(self):
-        self.umap_points = load_json_file(config.umap_data_file_path, [])
-        logging.info(
-            "Loaded %s UMAP points from file",
-            len(self.umap_points) if self.umap_points else 0,
-        )
-        self.meta_datas = load_json_file(config.meta_data_file_path, {})
+    def _read_local_snapshot(
+        self, meta_path: Path, umap_path: Path
+    ) -> Optional[tuple[dict, list]]:
+        if not meta_path.is_file() or not umap_path.is_file():
+            return None
+        metadata = load_json_file(str(meta_path), None)
+        umap_points = load_json_file(str(umap_path), None)
+        if not isinstance(metadata, dict) or not isinstance(umap_points, list):
+            logging.warning(
+                "Static cache snapshot is unusable: metadata must be an object and "
+                "UMAP data must be an array"
+            )
+            return None
+        return metadata, umap_points
+
+    def _load_snapshot(self, snapshot: tuple[dict, list]):
+        self.meta_datas, self.umap_points = snapshot
+        logging.info("Loaded %s UMAP points from file", len(self.umap_points))
         self.aggregated_metadata = normalize_aggregated_metadata(self.meta_datas)
         logging.info("Loaded aggregated metadata from file")
+
+    def _load_from_disk(self):
+        snapshot = self._read_local_snapshot(
+            Path(config.meta_data_file_path), Path(config.umap_data_file_path)
+        )
+        if snapshot is None:
+            raise RuntimeError("Newly written static cache snapshot is unusable")
+        self._load_snapshot(snapshot)
 
     def get_umap_points(self):
         return self.umap_points

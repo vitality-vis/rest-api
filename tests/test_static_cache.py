@@ -18,6 +18,8 @@ import pytest
 
 from service.static_cache import (
     CachedData,
+    build_cache_mismatch_warning,
+    classify_row_count_change,
     fingerprints_match,
     get_aggregated_metadata,
     read_collection_fingerprint,
@@ -288,46 +290,69 @@ def test_cached_data_init_uses_local_when_fingerprint_matches(tmp_path, monkeypa
         assert cache.zilliz_ready is True
 
 
-def test_cached_data_init_refreshes_when_stale(tmp_path, monkeypatch):
+def test_cached_data_init_uses_local_when_stale_without_refresh(tmp_path, monkeypatch):
     meta_p = tmp_path / "meta_data.json"
     umap_p = tmp_path / "umap_data.json"
     fp_p = tmp_path / "cache_fingerprint.json"
     local = {"collection": "paper_prod", "update_timestamp": 1, "row_count": 1}
     remote = {"collection": "paper_prod", "update_timestamp": 2, "row_count": 99}
+    points = [{"ID": "local"}]
 
     meta_p.write_text(json.dumps(_empty_meta()), encoding="utf-8")
-    umap_p.write_text(json.dumps([]), encoding="utf-8")
+    umap_p.write_text(json.dumps(points), encoding="utf-8")
     fp_p.write_text(json.dumps(local), encoding="utf-8")
-
     _patch_cache_paths(monkeypatch, meta_p, umap_p, fp_p)
     monkeypatch.setattr(
-        "service.static_cache.get_collection_fingerprint",
-        lambda *a, **k: remote,
+        "service.static_cache.get_collection_fingerprint", lambda *a, **k: remote
     )
-
-    def fake_write(embedding_type, fingerprint=None):
-        meta_p.write_text(
-            json.dumps(_empty_meta()),
-            encoding="utf-8",
-        )
-        umap_p.write_text(json.dumps([{"ID": "9"}]), encoding="utf-8")
-        fp_p.write_text(json.dumps(fingerprint or remote), encoding="utf-8")
-        return {
-            "metadata": {},
-            "umap_points": [{"ID": "9"}],
-            "fingerprint": fingerprint or remote,
-        }
-
-    monkeypatch.setattr(
-        "service.static_cache.write_static_cache_from_zilliz", fake_write
-    )
+    refresh = Mock()
+    monkeypatch.setattr("service.static_cache.write_static_cache_from_zilliz", refresh)
 
     cache = CachedData()
     cache.init()
-    assert cache.get_umap_points()[0]["ID"] == "9"
-    assert cache.fingerprint == remote
+
+    refresh.assert_not_called()
+    assert cache.get_umap_points() == points
+    assert cache.fingerprint == local
     assert cache.zilliz_ready is True
 
+
+def test_row_count_change_thresholds_and_invalid_values():
+    assert classify_row_count_change(100_000, 100_999)[0] is False
+    assert classify_row_count_change(100_000, 101_000)[0] is True
+    assert classify_row_count_change(100, 100)[0] is False
+    assert classify_row_count_change(100, 101)[0] is True
+    assert classify_row_count_change(0, 999)[0] is False
+    assert classify_row_count_change(0, 1000)[0] is True
+    assert classify_row_count_change(None, 1000) == (False, None, None)
+    assert classify_row_count_change("bad", 1000) == (False, None, None)
+
+
+def test_large_cache_mismatch_warning_is_red_and_actionable():
+    local = {"collection": "paper_prod", "update_timestamp": 1, "row_count": 1000}
+    remote = {"collection": "paper_prod", "update_timestamp": 2, "row_count": 2000}
+
+    warning = build_cache_mismatch_warning(local, remote)
+
+    assert "\033[1;31m" in warning
+    assert "STATIC CACHE MAY BE SIGNIFICANTLY OUT OF DATE" in warning
+    assert "local fingerprint:" in warning and "remote fingerprint:" in warning
+    assert "row delta: +1000" in warning
+    assert "No automatic refresh was performed" in warning
+    assert "continuing with local static cache" in warning
+    assert "cd rest-api && venv/bin/python script/export_zilliz_static_data.py" in warning
+
+
+def test_small_cache_mismatch_warning_is_yellow():
+    local = {"collection": "paper_prod", "update_timestamp": 1, "row_count": 100_000}
+    remote = {"collection": "paper_prod", "update_timestamp": 2, "row_count": 100_999}
+
+    warning = build_cache_mismatch_warning(local, remote)
+
+    assert "\033[1;33m" in warning
+    assert "STATIC CACHE FINGERPRINT MISMATCH" in warning
+    assert "small modification or normal Zilliz stats fluctuation" in warning
+    assert "row delta: +999" in warning
 
 def test_cached_data_init_uses_local_cache_when_remote_fingerprint_unavailable(
     tmp_path, monkeypatch
@@ -356,31 +381,137 @@ def test_cached_data_init_uses_local_cache_when_remote_fingerprint_unavailable(
     refresh.assert_not_called()
 
 
-def test_cached_data_init_keeps_local_cache_when_refresh_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("meta_content", "umap_content"),
+    [
+        ("not json", json.dumps([{"ID": "local"}])),
+        (json.dumps(_empty_meta()), json.dumps({"ID": "wrong-type"})),
+    ],
+)
+def test_cached_data_init_refreshes_unusable_local_snapshot_when_remote_available(
+    tmp_path, monkeypatch, meta_content, umap_content
+):
     meta_p = tmp_path / "meta_data.json"
     umap_p = tmp_path / "umap_data.json"
     fp_p = tmp_path / "cache_fingerprint.json"
-    local_fp = {"collection": "paper_prod", "update_timestamp": 1, "row_count": 1}
     remote_fp = {"collection": "paper_prod", "update_timestamp": 2, "row_count": 2}
-    points = [{"ID": "local"}]
-    meta_p.write_text(json.dumps(_empty_meta()), encoding="utf-8")
-    umap_p.write_text(json.dumps(points), encoding="utf-8")
-    fp_p.write_text(json.dumps(local_fp), encoding="utf-8")
+    meta_p.write_text(meta_content, encoding="utf-8")
+    umap_p.write_text(umap_content, encoding="utf-8")
+    fp_p.write_text(json.dumps(remote_fp), encoding="utf-8")
     _patch_cache_paths(monkeypatch, meta_p, umap_p, fp_p)
     monkeypatch.setattr(
         "service.static_cache.get_collection_fingerprint",
         lambda *_args, **_kwargs: remote_fp,
     )
-    refresh = Mock(side_effect=RuntimeError("Zilliz unavailable"))
+
+    def fake_write(embedding_type, fingerprint=None):
+        meta_p.write_text(json.dumps(_empty_meta()), encoding="utf-8")
+        umap_p.write_text(json.dumps([{"ID": "downloaded"}]), encoding="utf-8")
+        return {"fingerprint": fingerprint}
+
+    refresh = Mock(side_effect=fake_write)
     monkeypatch.setattr("service.static_cache.write_static_cache_from_zilliz", refresh)
 
     cache = CachedData()
     cache.init()
 
-    assert cache.get_umap_points() == points
-    assert cache.fingerprint == local_fp
-    assert cache.zilliz_ready is True
     refresh.assert_called_once_with("text-embedding-3-small", fingerprint=remote_fp)
+    assert cache.get_umap_points() == [{"ID": "downloaded"}]
+    assert cache.get_meta_datas() == _empty_meta()
+    assert cache.fingerprint == remote_fp
+
+
+@pytest.mark.parametrize(
+    ("meta_content", "umap_content"),
+    [
+        (json.dumps([]), json.dumps([{"ID": "local"}])),
+        (json.dumps(_empty_meta()), "not json"),
+    ],
+)
+def test_cached_data_init_uses_empty_cache_for_unusable_snapshot_without_remote(
+    tmp_path, monkeypatch, meta_content, umap_content
+):
+    meta_p = tmp_path / "meta_data.json"
+    umap_p = tmp_path / "umap_data.json"
+    fp_p = tmp_path / "cache_fingerprint.json"
+    local_fp = {"collection": "paper_prod", "update_timestamp": 1, "row_count": 1}
+    meta_p.write_text(meta_content, encoding="utf-8")
+    umap_p.write_text(umap_content, encoding="utf-8")
+    fp_p.write_text(json.dumps(local_fp), encoding="utf-8")
+    _patch_cache_paths(monkeypatch, meta_p, umap_p, fp_p)
+    monkeypatch.setattr(
+        "service.static_cache.get_collection_fingerprint",
+        lambda *_args, **_kwargs: None,
+    )
+    refresh = Mock()
+    monkeypatch.setattr("service.static_cache.write_static_cache_from_zilliz", refresh)
+
+    cache = CachedData()
+    cache.init()
+
+    refresh.assert_not_called()
+    assert cache.get_umap_points() == []
+    assert cache.get_meta_datas() == {}
+    assert cache.get_aggregated_metadata() == {}
+    assert cache.fingerprint == local_fp
+    assert cache.zilliz_ready is False
+
+
+def test_cached_data_init_refreshes_when_local_files_missing(tmp_path, monkeypatch):
+    meta_p = tmp_path / "meta_data.json"
+    umap_p = tmp_path / "umap_data.json"
+    fp_p = tmp_path / "cache_fingerprint.json"
+    remote_fp = {"collection": "paper_prod", "update_timestamp": 2, "row_count": 2}
+    _patch_cache_paths(monkeypatch, meta_p, umap_p, fp_p)
+    monkeypatch.setattr(
+        "service.static_cache.get_collection_fingerprint",
+        lambda *_args, **_kwargs: remote_fp,
+    )
+
+    def fake_write(embedding_type, fingerprint=None):
+        meta_p.write_text(json.dumps(_empty_meta()), encoding="utf-8")
+        umap_p.write_text(json.dumps([{"ID": "downloaded"}]), encoding="utf-8")
+        return {"fingerprint": fingerprint}
+
+    refresh = Mock(side_effect=fake_write)
+    monkeypatch.setattr("service.static_cache.write_static_cache_from_zilliz", refresh)
+
+    cache = CachedData()
+    cache.init()
+
+    refresh.assert_called_once_with("text-embedding-3-small", fingerprint=remote_fp)
+    assert cache.get_umap_points() == [{"ID": "downloaded"}]
+    assert cache.fingerprint == remote_fp
+    assert cache.zilliz_ready is True
+
+
+def test_cached_data_init_is_empty_when_missing_local_refresh_fails(
+    tmp_path, monkeypatch
+):
+    remote_fp = {"collection": "paper_prod", "update_timestamp": 2, "row_count": 2}
+    _patch_cache_paths(
+        monkeypatch,
+        tmp_path / "meta_data.json",
+        tmp_path / "umap_data.json",
+        tmp_path / "cache_fingerprint.json",
+    )
+    monkeypatch.setattr(
+        "service.static_cache.get_collection_fingerprint",
+        lambda *_args, **_kwargs: remote_fp,
+    )
+    monkeypatch.setattr(
+        "service.static_cache.write_static_cache_from_zilliz",
+        Mock(side_effect=RuntimeError("download failed")),
+    )
+
+    cache = CachedData()
+    cache.init()
+
+    assert cache.get_umap_points() == []
+    assert cache.get_meta_datas() == {}
+    assert cache.get_aggregated_metadata() == {}
+    assert cache.fingerprint == remote_fp
+    assert cache.zilliz_ready is True
 
 
 def test_cached_data_init_is_empty_when_no_local_cache_or_remote_fingerprint(

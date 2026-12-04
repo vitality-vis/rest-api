@@ -85,7 +85,7 @@ PORT=3000
 python script/export_zilliz_static_data.py
 ```
 
-This is optional: if the cache is missing or outdated, the API downloads fresh data from Zilliz on startup. Run this command only to pre-warm the local metadata, UMAP, and fingerprint files.
+This is optional: a stale but valid cache only produces a warning and remains in use. If the cache is missing or unreadable, the API downloads fresh data on startup when Zilliz is available. Run this command only to pre-warm the local metadata, UMAP, and fingerprint files.
 
 ---
 
