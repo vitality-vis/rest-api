@@ -341,7 +341,7 @@ def _map_coverage_ids(ids: list[str], limit: int) -> list[str] | None:
         if not isinstance(point, dict):
             continue
         paper_id = point.get("ID")
-        raw = point.get("specter_umap") or point.get("umap")
+        raw = point.get("umap") or point.get("specter_umap")
         if not isinstance(paper_id, str) or paper_id not in wanted or not isinstance(raw, dict):
             continue
         x, y = raw.get("x"), raw.get("y")

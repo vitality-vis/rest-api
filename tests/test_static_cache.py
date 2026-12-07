@@ -312,7 +312,15 @@ def test_cached_data_init_uses_local_when_stale_without_refresh(tmp_path, monkey
     cache.init()
 
     refresh.assert_not_called()
-    assert cache.get_umap_points() == points
+    assert cache.get_umap_points() == [
+        {
+            "ID": "local",
+            "Title": "",
+            "Year": None,
+            "Source": "",
+            "umap": None,
+        }
+    ]
     assert cache.fingerprint == local
     assert cache.zilliz_ready is True
 
@@ -375,7 +383,15 @@ def test_cached_data_init_uses_local_cache_when_remote_fingerprint_unavailable(
     cache = CachedData()
     cache.init()
 
-    assert cache.get_umap_points() == points
+    assert cache.get_umap_points() == [
+        {
+            "ID": "local",
+            "Title": "",
+            "Year": None,
+            "Source": "",
+            "umap": None,
+        }
+    ]
     assert cache.fingerprint == local_fp
     assert cache.zilliz_ready is False
     refresh.assert_not_called()
@@ -416,7 +432,15 @@ def test_cached_data_init_refreshes_unusable_local_snapshot_when_remote_availabl
     cache.init()
 
     refresh.assert_called_once_with("text-embedding-3-small", fingerprint=remote_fp)
-    assert cache.get_umap_points() == [{"ID": "downloaded"}]
+    assert cache.get_umap_points() == [
+        {
+            "ID": "downloaded",
+            "Title": "",
+            "Year": None,
+            "Source": "",
+            "umap": None,
+        }
+    ]
     assert cache.get_meta_datas() == _empty_meta()
     assert cache.fingerprint == remote_fp
 
@@ -480,7 +504,15 @@ def test_cached_data_init_refreshes_when_local_files_missing(tmp_path, monkeypat
     cache.init()
 
     refresh.assert_called_once_with("text-embedding-3-small", fingerprint=remote_fp)
-    assert cache.get_umap_points() == [{"ID": "downloaded"}]
+    assert cache.get_umap_points() == [
+        {
+            "ID": "downloaded",
+            "Title": "",
+            "Year": None,
+            "Source": "",
+            "umap": None,
+        }
+    ]
     assert cache.fingerprint == remote_fp
     assert cache.zilliz_ready is True
 

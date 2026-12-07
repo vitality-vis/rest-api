@@ -74,6 +74,11 @@ def search_hit_to_id_and_distance(hit: Any) -> Tuple[Optional[str], Optional[flo
     return str(document_id), distance
 
 
+# Scatter plots do not need full float64 JSON; 4 decimals keeps map layout stable
+# while cutting a large share of the /getUmapPoints payload.
+_UMAP_COORD_DECIMALS = 4
+
+
 def parse_coordinates(value: Any):
     """Decode current UMAP coordinate objects and normalize legacy arrays."""
     if isinstance(value, str):
@@ -88,25 +93,54 @@ def parse_coordinates(value: Any):
     return None
 
 
-def row_to_umap_point(row: dict) -> dict:
-    """Convert a Zilliz row or API paper into the UMAP snapshot representation."""
-    coordinates = parse_coordinates(
-        row.get("umap", row.get("specter_umap"))
+def slim_coordinates(value: Any) -> Optional[Dict[str, float]]:
+    """Keep only finite x/y, rounded for a smaller static UMAP payload."""
+    coords = parse_coordinates(value)
+    if not isinstance(coords, dict):
+        return None
+    try:
+        x = float(coords["x"])
+        y = float(coords["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not math.isfinite(x) or not math.isfinite(y):
+        return None
+    return {
+        "x": round(x, _UMAP_COORD_DECIMALS),
+        "y": round(y, _UMAP_COORD_DECIMALS),
+    }
+
+
+def slim_umap_point(point: dict) -> dict:
+    """Normalize one UMAP snapshot point to the lean public schema.
+
+    Public key is ``umap``. Older snapshots may still carry ``specter_umap`` /
+    ``ada_umap``; those are accepted on read and dropped from the output.
+    Nested nulls such as ``embedding_model`` are also stripped.
+    """
+    paper_id = point.get("ID") or point.get("paper_uid")
+    coordinates = slim_coordinates(
+        point.get("umap")
+        if point.get("umap") is not None
+        else point.get("specter_umap", point.get("ada_umap"))
     )
     return {
-        "ID": str(row.get("ID") or row.get("paper_uid"))
-        if row.get("ID") or row.get("paper_uid")
-        else None,
-        "Title": row.get("Title", row.get("title", "")),
-        "Year": row.get("Year", row.get("year")),
-        "Source": row.get("Source", row.get("source", "")),
-        "ada_umap": parse_coordinates(row.get("ada_umap")),
-        # The rebuilt frontend still reads ``specter_umap``.  The current
-        # collection exposes one generic ``umap`` field, so retain the legacy
-        # response key as a compatibility alias while also exposing ``umap``.
-        "specter_umap": coordinates,
+        "ID": str(paper_id) if paper_id else None,
+        "Title": point.get("Title", point.get("title", "")) or "",
+        "Year": point.get("Year", point.get("year")),
+        "Source": point.get("Source", point.get("source", "")) or "",
         "umap": coordinates,
     }
+
+
+def slim_umap_points(points: List[dict]) -> List[dict]:
+    """Normalize a UMAP snapshot list for cache storage and /getUmapPoints."""
+    return [slim_umap_point(point) for point in points if isinstance(point, dict)]
+
+
+def row_to_umap_point(row: dict) -> dict:
+    """Convert a Zilliz row or API paper into the lean UMAP snapshot shape."""
+    return slim_umap_point(row)
 
 
 def rows_to_umap_points(rows: List[dict]) -> List[dict]:

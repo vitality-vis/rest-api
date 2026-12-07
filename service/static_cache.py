@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 import config
 from logger_config import get_logger
 from config import DEFAULT_EMBEDDING_MODEL
+from repositories.zilliz.mappers import slim_umap_points
 from service import zilliz
 from service.metadata_normalizer import normalize_aggregated_metadata, parse_string_list
 
@@ -397,7 +398,11 @@ class CachedData:
         return metadata, umap_points
 
     def _load_snapshot(self, snapshot: tuple[dict, list]):
-        self.meta_datas, self.umap_points = snapshot
+        self.meta_datas, raw_umap_points = snapshot
+        # Older snapshots still include legacy aliases (umap / ada_umap) and
+        # nested nulls; normalize once on load so /getUmapPoints stays lean
+        # without requiring an immediate cache rebuild.
+        self.umap_points = slim_umap_points(raw_umap_points)
         logging.info("Loaded %s UMAP points from file", len(self.umap_points))
         self.aggregated_metadata = normalize_aggregated_metadata(self.meta_datas)
         logging.info("Loaded aggregated metadata from file")

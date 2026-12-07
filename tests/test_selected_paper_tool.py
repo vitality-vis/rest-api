@@ -189,7 +189,7 @@ def test_map_group_representative_sampling_uses_map_space_coverage(monkeypatch):
     points = [
         {
             "ID": f"paper-{index}",
-            "specter_umap": {"x": float(index), "y": 0.0},
+            "umap": {"x": float(index), "y": 0.0},
         }
         for index in range(10)
     ]
@@ -235,7 +235,7 @@ def test_library_group_representative_sampling_uses_even_coverage(monkeypatch):
         lambda: [
             {
                 "ID": f"paper-{index}",
-                "specter_umap": {"x": float(index), "y": 0.0},
+                "umap": {"x": float(index), "y": 0.0},
             }
             for index in range(10)
         ],
@@ -262,7 +262,7 @@ def test_all_groups_representative_sampling_is_stratified(monkeypatch):
         lambda: [
             {
                 "ID": f"paper-{index}",
-                "specter_umap": {"x": float(index), "y": 0.0},
+                "umap": {"x": float(index), "y": 0.0},
             }
             for index in range(8)
         ],
@@ -292,11 +292,11 @@ def test_stratified_sampling_respects_limit_when_map_quota_is_zero(monkeypatch):
         lambda: [
             {
                 "ID": "paper-0",
-                "specter_umap": {"x": 0.0, "y": 0.0},
+                "umap": {"x": 0.0, "y": 0.0},
             },
             {
                 "ID": "paper-1",
-                "specter_umap": {"x": 1.0, "y": 0.0},
+                "umap": {"x": 1.0, "y": 0.0},
             },
         ],
     )
