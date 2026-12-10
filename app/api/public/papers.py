@@ -1,5 +1,8 @@
 """Public paper search, similarity, and citations endpoints."""
 
+import threading
+import time
+
 from flask import Blueprint, jsonify, request
 from flask_cors import cross_origin
 from pydantic import ValidationError
@@ -27,7 +30,31 @@ from service.search import (
 
 
 MAX_PAPERS_PAGE_SIZE = 100
+DEFAULT_PAPERS_CACHE_TTL = 60
+_default_papers_cache_lock = threading.Lock()
+_default_papers_cache = {}
 papers_bp = Blueprint("papers", __name__)
+
+
+def clear_default_papers_cache():
+    """Clear cached first pages, including between isolated test cases."""
+    with _default_papers_cache_lock:
+        _default_papers_cache.clear()
+
+
+def _is_default_first_page(query: SearchRequest) -> bool:
+    text_or_list_filters = (
+        "search_query", "title", "abstract", "author", "source", "keyword", "id_list",
+    )
+    numeric_filters = (
+        "min_year", "max_year", "min_citation_counts", "max_citation_counts",
+    )
+    return (
+        query.offset == 0
+        and query.search_mode == "bool"
+        and not any(getattr(query, field) for field in text_or_list_filters)
+        and all(getattr(query, field) is None for field in numeric_filters)
+    )
 
 
 def _bounded_int(value, *, default: int, minimum: int, maximum: int) -> int:
@@ -72,6 +99,12 @@ def get_papers():
         query.embedding_model
     ):
         return jsonify({"error": "Unsupported embedding_model"}), 400
+    cacheable = _is_default_first_page(query)
+    if cacheable:
+        with _default_papers_cache_lock:
+            entry = _default_papers_cache.get(query.limit)
+            if entry and entry[0] > time.monotonic():
+                return jsonify(entry[1])
     try:
         result = search(query)
     except ExactSearchExpressionError as error:
@@ -84,8 +117,16 @@ def get_papers():
         has_more=result.has_more,
     )
     if hasattr(response, "model_dump"):
-        return jsonify(response.model_dump(by_alias=True, exclude_none=True))
-    return jsonify(response.dict(by_alias=True, exclude_none=True))
+        payload = response.model_dump(by_alias=True, exclude_none=True)
+    else:
+        payload = response.dict(by_alias=True, exclude_none=True)
+    if cacheable:
+        with _default_papers_cache_lock:
+            _default_papers_cache[query.limit] = (
+                time.monotonic() + DEFAULT_PAPERS_CACHE_TTL,
+                payload,
+            )
+    return jsonify(payload)
 
 
 @papers_bp.route("/getSimilarPapers", methods=["POST"])

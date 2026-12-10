@@ -7,12 +7,14 @@ Run against an already-running API server:
 from __future__ import annotations
 
 import os
+import gzip
 
 import pytest
 import requests
 
-
-pytestmark = pytest.mark.live
+from app.api.public.corpus import corpus_bp
+from app.wsgi import create_flask_app
+from service.static_cache import CachedData
 
 
 @pytest.fixture(scope="session")
@@ -46,11 +48,13 @@ def _post_json(api_base_url: str, path: str, payload: dict):
     return response.json()
 
 
+@pytest.mark.live
 def test_get_umap_points(api_base_url):
     """The running API serves the unchanged UMAP endpoint as a JSON array."""
     assert isinstance(_get_json(api_base_url, "/getUmapPoints"), list)
 
 
+@pytest.mark.live
 def test_get_metadata(api_base_url):
     """The running API serves all filter facets at the unchanged metadata endpoint."""
     data = _get_json(api_base_url, "/getMetaData")
@@ -65,6 +69,7 @@ def test_get_metadata(api_base_url):
     } <= data.keys()
 
 
+@pytest.mark.live
 def test_get_papers_initial_load(api_base_url):
     """The frontend bootstrap can load its first page of 100 papers."""
     data = _post_json(api_base_url, "/getPapers", {"offset": 0, "limit": 100})
@@ -74,3 +79,70 @@ def test_get_papers_initial_load(api_base_url):
     assert len(data["papers"]) == 100
     assert isinstance(data.get("total"), int)
     assert data["total"] >= len(data["papers"])
+
+
+@pytest.fixture
+def corpus_client(monkeypatch):
+    cache = CachedData()
+    cache._load_snapshot((
+        {
+            "authors_summary": [{"_id": "José", "count": 1}],
+            "sources_summary": [], "keywords_summary": [],
+            "years_summary": [], "citation_counts": [],
+        },
+        [{"ID": "one", "Title": "Café"}],
+    ))
+    monkeypatch.setattr("app.api.public.corpus.cached_data", cache)
+    app = create_flask_app(serve_frontend=False)
+    app.register_blueprint(corpus_bp)
+    return app.test_client(), cache
+
+
+@pytest.mark.parametrize("path", ["/getUmapPoints", "/getMetaData"])
+def test_corpus_cached_response_gzip_etag_and_conditional(corpus_client, path):
+    client, _ = corpus_client
+    plain = client.get(path)
+    zipped = client.get(path, headers={"Accept-Encoding": "gzip"})
+
+    assert plain.status_code == zipped.status_code == 200
+    assert plain.content_type.startswith("application/json")
+    assert plain.headers["Cache-Control"] == "public, max-age=300, stale-while-revalidate=86400"
+    assert plain.headers["Vary"] == "Accept-Encoding"
+    assert plain.headers["ETag"] == zipped.headers["ETag"]
+    assert zipped.headers["Content-Encoding"] == "gzip"
+    assert gzip.decompress(zipped.data) == plain.data
+
+    conditional = client.get(path, headers={
+        "Accept-Encoding": "gzip",
+        "If-None-Match": zipped.headers["ETag"],
+    })
+    assert conditional.status_code == 304
+    assert conditional.data == b""
+    assert conditional.headers["ETag"] == zipped.headers["ETag"]
+    assert conditional.headers["Cache-Control"] == plain.headers["Cache-Control"]
+    assert conditional.headers["Vary"] == "Accept-Encoding"
+
+
+def test_corpus_endpoints_follow_monkeypatched_getters(corpus_client, monkeypatch):
+    client, cache = corpus_client
+    monkeypatch.setattr(cache, "get_umap_points", lambda: [{"ID": "new"}])
+    monkeypatch.setattr(cache, "get_aggregated_metadata", lambda: {"new": True})
+
+    assert client.get("/getUmapPoints").json == [{"ID": "new"}]
+    assert client.get("/getMetaData").json == {"new": True}
+
+
+def test_metadata_empty_cache_uses_live_fallback(corpus_client, monkeypatch):
+    client, cache = corpus_client
+    cache.aggregated_metadata = {}
+    for name in (
+        "get_distinct_authors_with_counts", "get_distinct_sources_with_counts",
+        "get_distinct_keywords_with_counts", "get_distinct_years_with_counts",
+        "get_distinct_citation_counts",
+    ):
+        monkeypatch.setattr(f"app.api.public.corpus.zilliz.{name}", lambda: [])
+
+    response = client.get("/getMetaData")
+    assert response.status_code == 200
+    assert response.json["authors_summary"] == []
+    assert "Cache-Control" not in response.headers

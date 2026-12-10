@@ -10,6 +10,8 @@ live tests are read-only (fingerprint only).
 from __future__ import annotations
 
 import json
+import gzip
+import hashlib
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -288,6 +290,58 @@ def test_cached_data_init_uses_local_when_fingerprint_matches(tmp_path, monkeypa
         assert len(cache.get_umap_points()) == 1
         assert cache.fingerprint == fp
         assert cache.zilliz_ready is True
+
+
+def test_cached_data_prepares_compact_payloads_and_tracks_replacements():
+    cache = CachedData()
+    cache._load_snapshot((
+        {**_empty_meta(), "authors_summary": [{"_id": "José", "count": 1}]},
+        [{"ID": "one", "Title": "Café"}],
+    ))
+
+    for value, payload in (
+        (cache.get_umap_points(), cache.get_umap_points_http_payload()),
+        (cache.get_aggregated_metadata(), cache.get_aggregated_metadata_http_payload()),
+    ):
+        expected = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        assert payload.json_bytes == expected
+        assert gzip.decompress(payload.gzip_bytes) == expected
+        assert payload.etag == hashlib.sha256(expected).hexdigest()
+
+    original = cache.get_umap_points_http_payload()
+    assert cache.get_umap_points_http_payload() is original
+    cache.umap_points = [{"ID": "replaced"}]
+    assert json.loads(cache.get_umap_points_http_payload().json_bytes) == [{"ID": "replaced"}]
+    assert cache.get_umap_points_http_payload().etag != original.etag
+
+
+def test_cached_data_payload_helpers_follow_monkeypatched_getters(monkeypatch):
+    cache = CachedData()
+    cache._load_snapshot((_empty_meta(), []))
+    monkeypatch.setattr(cache, "get_umap_points", lambda: [{"ID": "patched"}])
+    monkeypatch.setattr(cache, "get_aggregated_metadata", lambda: {"patched": True})
+
+    assert json.loads(cache.get_umap_points_http_payload().json_bytes) == [{"ID": "patched"}]
+    assert json.loads(cache.get_aggregated_metadata_http_payload().json_bytes) == {"patched": True}
+
+
+def test_cached_data_empty_defaults_have_prepared_payloads(tmp_path, monkeypatch):
+    _patch_cache_paths(
+        monkeypatch,
+        tmp_path / "missing_meta.json",
+        tmp_path / "missing_umap.json",
+        tmp_path / "missing_fingerprint.json",
+    )
+    monkeypatch.setattr(
+        "service.static_cache.get_collection_fingerprint", lambda *_args, **_kwargs: None
+    )
+    cache = CachedData()
+    cache.init()
+
+    assert cache.get_umap_points_http_payload().json_bytes == b"[]"
+    assert cache.get_aggregated_metadata_http_payload().json_bytes == b"{}"
+    assert cache.get_umap_points_http_payload() is cache._umap_http_payload
+    assert cache.get_aggregated_metadata_http_payload() is cache._metadata_http_payload
 
 
 def test_cached_data_init_uses_local_when_stale_without_refresh(tmp_path, monkeypatch):

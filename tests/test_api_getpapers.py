@@ -14,8 +14,9 @@ import os
 import pytest
 import requests
 
-
-pytestmark = pytest.mark.live
+from app.api.public import papers as papers_module
+from app.wsgi import create_flask_app
+from model.paper import SearchResult
 
 
 @pytest.fixture(scope="session")
@@ -63,6 +64,7 @@ def _assert_relevance_payload(data: dict) -> dict:
     return data
 
 
+@pytest.mark.live
 def test_get_papers_corpus_total(api_base_url, capsys):
     """Unfiltered /getPapers should return the full corpus size via num_entities."""
     data = _assert_papers_payload(
@@ -79,6 +81,7 @@ def test_get_papers_corpus_total(api_base_url, capsys):
         assert data["has_more"] is True
 
 
+@pytest.mark.live
 def test_get_papers_chi_source_total(api_base_url, capsys):
     """Source filter CHI should return an exact filtered total via count(*)."""
     payload = {"offset": 0, "limit": 100, "source": ["CHI"]}
@@ -111,6 +114,7 @@ def test_get_papers_chi_source_total(api_base_url, capsys):
         assert len(data["papers"]) == data["total"]
 
 
+@pytest.mark.live
 def test_get_papers_cross_field_search_query(api_base_url):
     """Exact search should accept Boolean terms across paper metadata."""
     payload = {
@@ -132,6 +136,7 @@ def test_get_papers_cross_field_search_query(api_base_url):
     assert data["total"] > 0
 
 
+@pytest.mark.live
 def test_get_papers_bm25_with_year_filter(api_base_url):
     """Native sparse BM25 ranks a multi-word query within metadata filters."""
     payload = {
@@ -146,6 +151,7 @@ def test_get_papers_bm25_with_year_filter(api_base_url):
     assert all(paper.get("Year") is not None and paper["Year"] >= 2020 for paper in data["papers"])
 
 
+@pytest.mark.live
 def test_get_papers_bm25_offset_page(api_base_url):
     """BM25 offset supports the frontend's Load more request."""
     # Match frontend fetchPapers default page size (limit=100).
@@ -184,6 +190,7 @@ def test_get_papers_bm25_offset_page(api_base_url):
     assert first_page["papers"][-1]["score"] >= second_page["papers"][0]["score"]
 
 
+@pytest.mark.live
 def test_get_papers_rejects_unknown_search_mode(api_base_url):
     """Invalid modes must not silently fall back to exact search."""
     try:
@@ -199,6 +206,7 @@ def test_get_papers_rejects_unknown_search_mode(api_base_url):
     assert response.headers.get("Content-Type", "").startswith("application/json")
 
 
+@pytest.mark.live
 def test_get_papers_vector_with_year_filter(api_base_url):
     """Dense vector search ranks a multi-word query within metadata filters."""
     payload = {
@@ -225,6 +233,7 @@ def test_get_papers_vector_with_year_filter(api_base_url):
     assert all(paper.get("Year") is not None and paper["Year"] >= 2020 for paper in data["papers"])
 
 
+@pytest.mark.live
 def test_get_papers_vector_offset_page(api_base_url):
     """Dense vector search supports the frontend's Load more request."""
     payload = {
@@ -267,6 +276,7 @@ def test_get_papers_vector_offset_page(api_base_url):
     assert first_page["papers"][-1]["score"] >= second_page["papers"][0]["score"]
 
 
+@pytest.mark.live
 def test_get_similar_papers_rrf(api_base_url):
     """Multiple seed papers should return non-seed papers ranked by RRF."""
     payload = {
@@ -293,3 +303,70 @@ def test_get_similar_papers_rrf(api_base_url):
     assert data["papers"], "Expected similar papers for the known live seed IDs"
     seed_ids = set(payload["seed_ids"])
     assert all(paper.get("ID") not in seed_ids for paper in data["papers"])
+
+
+@pytest.fixture
+def papers_client(monkeypatch):
+    papers_module.clear_default_papers_cache()
+    app = create_flask_app(serve_frontend=False)
+    app.register_blueprint(papers_module.papers_bp)
+    yield app.test_client()
+    papers_module.clear_default_papers_cache()
+
+
+def test_default_first_page_cached_by_limit_and_cleared(papers_client, monkeypatch):
+    calls = []
+
+    def fake_search(query):
+        calls.append(query.limit)
+        return SearchResult(papers=[{"ID": str(len(calls))}], total=10, has_more=True)
+
+    monkeypatch.setattr(papers_module, "search", fake_search)
+    first = papers_client.post("/getPapers", json={"offset": 0, "limit": 10}).json
+    second = papers_client.get("/getPapers?limit=10").json
+    assert second == first
+    assert calls == [10]
+
+    papers_client.post("/getPapers", json={"limit": 20})
+    assert calls == [10, 20]
+
+    papers_module.clear_default_papers_cache()
+    assert papers_client.post("/getPapers", json={"limit": 10}).json != first
+    assert calls == [10, 20, 10]
+
+
+def test_default_first_page_expires(papers_client, monkeypatch):
+    now = [100.0]
+    calls = []
+    monkeypatch.setattr(papers_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        papers_module,
+        "search",
+        lambda query: (calls.append(query.limit) or SearchResult(papers=[], total=len(calls))),
+    )
+    assert papers_client.post("/getPapers", json={"limit": 10}).json["total"] == 1
+    now[0] = 159.0
+    assert papers_client.post("/getPapers", json={"limit": 10}).json["total"] == 1
+    now[0] = 160.0
+    assert papers_client.post("/getPapers", json={"limit": 10}).json["total"] == 2
+    assert calls == [10, 10]
+
+
+@pytest.mark.parametrize("extra", [
+    {"offset": 1}, {"search_query": "visual"}, {"title": "visual"},
+    {"abstract": "visual"}, {"author": ["A"]}, {"source": ["CHI"]},
+    {"keyword": ["viz"]}, {"min_year": 2020}, {"max_year": 2024},
+    {"min_citation_counts": 1}, {"max_citation_counts": 5},
+    {"id_list": ["one"]}, {"search_mode": "exact"},
+])
+def test_filtered_or_later_page_bypasses_cache(papers_client, monkeypatch, extra):
+    calls = []
+    monkeypatch.setattr(
+        papers_module,
+        "search",
+        lambda query: (calls.append(query) or SearchResult(papers=[], total=len(calls))),
+    )
+    request_body = {"limit": 10, **extra}
+    assert papers_client.post("/getPapers", json=request_body).json["total"] == 1
+    assert papers_client.post("/getPapers", json=request_body).json["total"] == 2
+    assert len(calls) == 2

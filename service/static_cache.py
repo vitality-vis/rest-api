@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import json
 import math
+import gzip
+import hashlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,6 +21,22 @@ from service import zilliz
 from service.metadata_normalizer import normalize_aggregated_metadata, parse_string_list
 
 logging = get_logger()
+
+
+@dataclass(frozen=True)
+class HttpPayload:
+    json_bytes: bytes
+    gzip_bytes: bytes
+    etag: str
+
+
+def _encode_http_payload(value: Any) -> HttpPayload:
+    json_bytes = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return HttpPayload(
+        json_bytes=json_bytes,
+        gzip_bytes=gzip.compress(json_bytes, compresslevel=6),
+        etag=hashlib.sha256(json_bytes).hexdigest(),
+    )
 
 
 class ZillizFingerprintError(RuntimeError):
@@ -381,6 +400,7 @@ class CachedData:
         self.meta_datas = {}
         self.aggregated_metadata = {}
         self.fingerprint = remote_fp or local_fp
+        self._prepare_http_payloads()
 
     def _read_local_snapshot(
         self, meta_path: Path, umap_path: Path
@@ -406,6 +426,25 @@ class CachedData:
         logging.info("Loaded %s UMAP points from file", len(self.umap_points))
         self.aggregated_metadata = normalize_aggregated_metadata(self.meta_datas)
         logging.info("Loaded aggregated metadata from file")
+        self._prepare_http_payloads()
+
+    def _prepare_http_payloads(self):
+        self._serialized_umap_ref = self.umap_points
+        self._umap_http_payload = _encode_http_payload(self.umap_points)
+        self._serialized_metadata_ref = self.aggregated_metadata
+        self._metadata_http_payload = _encode_http_payload(self.aggregated_metadata)
+
+    def get_umap_points_http_payload(self) -> HttpPayload:
+        current = self.get_umap_points()
+        if current is self.__dict__.get("_serialized_umap_ref") and "_umap_http_payload" in self.__dict__:
+            return self._umap_http_payload
+        return _encode_http_payload(current)
+
+    def get_aggregated_metadata_http_payload(self) -> HttpPayload:
+        current = self.get_aggregated_metadata()
+        if current is self.__dict__.get("_serialized_metadata_ref") and "_metadata_http_payload" in self.__dict__:
+            return self._metadata_http_payload
+        return _encode_http_payload(current)
 
     def _load_from_disk(self):
         snapshot = self._read_local_snapshot(
