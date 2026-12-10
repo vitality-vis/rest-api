@@ -745,7 +745,7 @@ def _ingest_pdf_events(user_id: str, project_id: str, pdf_bytes: bytes, filename
             user_id=user_id, paper_id=paper_id, pdf_bytes=pdf_bytes, filename=filename,
             metadata_snapshot=None, create_if_missing=False,
             preserve_metadata_snapshot=imported, full_text=full_text,
-            page_count=page_count, background_storage=True,
+            page_count=page_count, background_storage=False,
         )
         membership_future.result()
         stored = stored_future.result()

@@ -60,7 +60,7 @@ def test_matched_paper_is_saved_and_uploaded(client):
     assert upload.call_args.kwargs["paper_id"] == "corpus-1"
     assert upload.call_args.kwargs["full_text"] == "text"
     assert upload.call_args.kwargs["page_count"] == 1
-    assert upload.call_args.kwargs["background_storage"] is True
+    assert upload.call_args.kwargs["background_storage"] is False
 
 
 def test_stream_reports_real_stages_then_done(client):
