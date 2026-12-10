@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
-from app.chat.events import AgentAction, PapersResult, RunnerEvent, TextDelta
+from app.chat.events import AgentAction, PapersResult, RunnerEvent, TextDelta, TokenUsage
 from app.chat.models import PreparedChatTurn
 from app.chat.run_control import RunControl
 
@@ -54,7 +54,7 @@ async def adapt_runner_output(
     async for chunk in run_agent(agent_request):
         if control is not None:
             control.raise_if_aborted()
-        if isinstance(chunk, (AgentAction, TextDelta, PapersResult)):
+        if isinstance(chunk, (AgentAction, TextDelta, PapersResult, TokenUsage)):
             yield chunk
         else:
             yield TextDelta(text=str(chunk))

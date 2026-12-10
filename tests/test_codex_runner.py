@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.chat.events import AgentAction, PapersResult, TextDelta
+from app.chat.events import AgentAction, PapersResult, TextDelta, TokenUsage
 from app.chat.run_control import RunAborted, RunControl
 from app.codex.runner import (
     DEVELOPER_INSTRUCTIONS,
@@ -105,6 +105,70 @@ class FakeCodex:
 
     def clear_thread(self, thread_id):
         assert thread_id == "thr-1"
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_turn_reports_latest_token_usage_with_model_and_provider(monkeypatch, custom):
+    class UsageCodex(FakeCodex):
+        async def request(self, method, params, timeout=None):
+            if method != "turn/start":
+                return await super().request(method, params, timeout=timeout)
+            self.requests.append((method, params))
+            for input_tokens in (1, 12):
+                self.listener({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": "thr-1",
+                        "tokenUsage": {
+                            "last": {
+                                "inputTokens": input_tokens,
+                                "cachedInputTokens": 3,
+                                "outputTokens": 5,
+                                "reasoningOutputTokens": 2,
+                                "totalTokens": input_tokens + 5,
+                            },
+                            "modelContextWindow": 128000,
+                        },
+                    },
+                })
+            self.listener({
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": "thr-1", "delta": "Answer"},
+            })
+            self.listener({
+                "method": "turn/completed",
+                "params": {"turn": {"id": "turn-1", "status": "completed"}},
+            })
+            return {"turn": {"id": "turn-1", "status": "inProgress"}}
+
+    monkeypatch.setattr("app.codex.runner.config.CODEX_MODEL", "builtin-model")
+    request = SimpleNamespace(
+        text="Hello", history=[], selected_paper_ids=[], user_id="usage-user",
+        chat_id="usage-chat", effort="low", control=None,
+        has_codex_thread=False,
+        custom_api=(CustomApiConfig("https://example.com/v1", "secret", "custom-model")
+                    if custom else None),
+    )
+    events = asyncio.run(collect(run(request, client=UsageCodex())))
+    usage = [event for event in events if isinstance(event, TokenUsage)]
+    assert usage == [TokenUsage(
+        input_tokens=12, cached_input_tokens=3, output_tokens=5,
+        reasoning_output_tokens=2, total_tokens=17,
+        model="custom-model" if custom else "builtin-model",
+        provider="custom" if custom else "built-in",
+        model_context_window=128000,
+    )]
+    assert events[-1] == usage[0]
+
+
+def test_malformed_token_usage_notifications_are_ignored():
+    from app.codex.runner import _event_from_notification
+
+    for last in (None, {}, {"inputTokens": -1}, {"inputTokens": True}):
+        assert _event_from_notification({
+            "method": "thread/tokenUsage/updated",
+            "params": {"tokenUsage": {"last": last}},
+        }) is None
 
 
 def test_byok_uses_ephemeral_client_and_drops_shared_thread(monkeypatch):

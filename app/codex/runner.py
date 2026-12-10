@@ -10,10 +10,11 @@ import tempfile
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
-from app.chat.events import AgentAction, PapersResult, TextDelta
+import config
+from app.chat.events import AgentAction, PapersResult, TextDelta, TokenUsage
 from app.chat.run_control import RunControl
 from app.codex.client import CodexClient, get_shared_client
 from app.codex.custom_provider import CustomApiConfig, custom_subprocess_env, write_custom_codex_config
@@ -129,7 +130,11 @@ async def _run_locked(
                 await active.close()
         return
     active = client or await get_shared_client()
-    async for event in _run_with_active(request, active):
+    async for event in _run_with_active(
+        request,
+        active,
+        custom_api=custom_api if isinstance(custom_api, CustomApiConfig) else None,
+    ):
         yield event
 
 
@@ -223,8 +228,27 @@ async def _run_with_active(
         )
         turn_id = str(turn["turn"]["id"])
         answer_chunks: list[str] = []
+        if custom_api is not None:
+            usage_model = custom_api.model
+            usage_provider: Literal["built-in", "custom"] = "custom"
+        else:
+            from app.codex.azure_config import resolve_codex_model
+
+            usage_model = (
+                config.CODEX_MODEL
+                or config.AZURE_OPENAI_DEFAULT_MODEL
+                or resolve_codex_model()
+                or None
+            )
+            usage_provider = "built-in"
         async for event in _iter_turn_events(
-            active, output, thread_id=thread_id, turn_id=turn_id, control=control
+            active,
+            output,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            control=control,
+            usage_model=usage_model,
+            usage_provider=usage_provider,
         ):
             if isinstance(event, TextDelta) and event.text:
                 answer_chunks.append(event.text)
@@ -495,8 +519,11 @@ async def _iter_turn_events(
     thread_id: str,
     turn_id: str,
     control: RunControl | None,
+    usage_model: str | None,
+    usage_provider: Literal["built-in", "custom"],
 ) -> AsyncIterator[object]:
     saw_text = False
+    latest_usage: TokenUsage | None = None
     while True:
         if control is not None:
             try:
@@ -523,6 +550,9 @@ async def _iter_turn_events(
         event = _event_from_notification(item)
         if event is None:
             continue
+        if isinstance(event, TokenUsage):
+            latest_usage = event
+            continue
         if isinstance(event, TextDelta):
             saw_text = True
             yield event
@@ -530,6 +560,8 @@ async def _iter_turn_events(
         if event == "completed":
             if not saw_text:
                 yield TextDelta(text="I couldn't produce a response. Please try again.")
+            if latest_usage is not None:
+                yield replace(latest_usage, model=usage_model, provider=usage_provider)
             return
         if event == "failed":
             raise RuntimeError("Codex could not complete this response.")
@@ -577,6 +609,24 @@ def _event_from_notification(message: object) -> object | None:
         return None
     method = message.get("method")
     params = message.get("params") if isinstance(message.get("params"), dict) else {}
+    if method == "thread/tokenUsage/updated":
+        token_usage = params.get("tokenUsage")
+        if not isinstance(token_usage, dict):
+            return None
+        last = token_usage.get("last")
+        if not isinstance(last, dict):
+            return None
+        names = (
+            "inputTokens", "cachedInputTokens", "outputTokens",
+            "reasoningOutputTokens", "totalTokens",
+        )
+        values = [last.get(name) for name in names]
+        if any(type(value) is not int or value < 0 for value in values):
+            return None
+        window = token_usage.get("modelContextWindow")
+        if window is not None and (type(window) is not int or window < 0):
+            return None
+        return TokenUsage(*values, model_context_window=window)
     if method in {"item/started", "item/completed"}:
         item = params.get("item")
         if isinstance(item, dict) and item.get("type") == "reasoning":

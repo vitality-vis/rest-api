@@ -55,6 +55,7 @@ def _event_data(event: ChatEvent) -> dict[str, object]:
         return {
             "durationMs": event.duration_ms,
             **({"degraded": True} if event.degraded else {}),
+            **({"usage": event.usage.to_dict()} if event.usage is not None else {}),
         }
     if isinstance(event, RunFailed):
         return {

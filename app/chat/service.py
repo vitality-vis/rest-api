@@ -15,6 +15,7 @@ from app.chat.events import (
     RunCompleted,
     RunFailed,
     TextDelta,
+    TokenUsage,
 )
 from app.chat.models import PreparedChatTurn
 from app.chat.persistence import save_assistant_result
@@ -44,6 +45,7 @@ async def iter_chat_turn_events(
     stream_completed = False
     stream_error: str | None = None
     papers_result: PapersResult | None = None
+    token_usage: TokenUsage | None = None
     degraded = False
     aborted: RunAborted | None = None
 
@@ -58,6 +60,9 @@ async def iter_chat_turn_events(
                     assistant_chunks.append(event.text)
                 elif isinstance(event, PapersResult):
                     papers_result = event
+                elif isinstance(event, TokenUsage):
+                    token_usage = event
+                    continue
                 elif isinstance(event, AgentAction) and event.status == "failed":
                     degraded = True
                 yield event
@@ -80,6 +85,17 @@ async def iter_chat_turn_events(
             yield TextDelta(text=FALLBACK_TEXT)
 
         duration_ms = round((monotonic() - started_at) * 1000)
+        context: dict[str, object] = {}
+        if papers_result is not None:
+            context["papersResult"] = {
+                "ids": papers_result.ids,
+                "rankedIds": papers_result.ranked_ids,
+                "policy": papers_result.policy,
+                "effort": papers_result.effort,
+                "countKnown": papers_result.count_known,
+            }
+        if token_usage is not None:
+            context["tokenUsage"] = token_usage.to_dict()
         if prepared.user_id:
             persisted = save_assistant_result(
                 conversation_id=prepared.request.chat_id,
@@ -88,19 +104,7 @@ async def iter_chat_turn_events(
                 duration_ms=duration_ms,
                 error_message=stream_error,
                 message_id=prepared.request.assistant_message_id,
-                context=(
-                    {
-                        "papersResult": {
-                            "ids": papers_result.ids,
-                            "rankedIds": papers_result.ranked_ids,
-                            "policy": papers_result.policy,
-                            "effort": papers_result.effort,
-                            "countKnown": papers_result.count_known,
-                        }
-                    }
-                    if papers_result is not None
-                    else None
-                ),
+                context=context or None,
                 log=active_logger,
             )
             if not persisted:
@@ -126,7 +130,7 @@ async def iter_chat_turn_events(
                 retryable=aborted.retryable,
             )
         elif stream_completed:
-            yield RunCompleted(duration_ms=duration_ms, degraded=degraded)
+            yield RunCompleted(duration_ms=duration_ms, degraded=degraded, usage=token_usage)
         else:
             yield RunFailed(
                 message=FALLBACK_TEXT,

@@ -10,7 +10,8 @@ from typing import Any
 
 import pytest
 
-from app.chat.events import ChatEvent, RunCompleted, RunFailed, TextDelta
+from app.chat.events import ChatEvent, PapersResult, RunCompleted, RunFailed, TextDelta, TokenUsage
+from app.chat.sse import SSEEncoder
 from app.chat.models import (
     ChatConflictError,
     ChatTurnRequest,
@@ -383,6 +384,50 @@ def test_authenticated_turn_persists_assistant_on_completion(monkeypatch):
     assert saved["status"] == "completed"
     assert saved["message_id"] == "asst-1"
     assert saved["error_message"] is None
+
+
+def test_token_usage_is_persisted_and_reported_in_completion(monkeypatch):
+    saved: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "app.chat.service.save_assistant_result",
+        lambda **kwargs: saved.update(kwargs) or True,
+    )
+    usage = TokenUsage(
+        input_tokens=12, cached_input_tokens=3, output_tokens=5,
+        reasoning_output_tokens=2, total_tokens=17,
+        model="test-model", provider="custom", model_context_window=128000,
+    )
+
+    async def runner(_request):
+        yield TextDelta(text="Answer")
+        yield PapersResult(ids=["paper-1"], ranked_ids=["paper-1"], policy="test", effort="low")
+        yield usage
+
+    prepared = PreparedChatTurn(
+        request=ChatTurnRequest(
+            project_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            text="Hello", chat_id="usage-chat",
+        ),
+        user_id="usage-user", history=[],
+    )
+    events = asyncio.run(_collect_events(prepared, runner))
+    assert not any(isinstance(event, TokenUsage) for event in events)
+    assert saved["context"] == {
+        "papersResult": {
+            "ids": ["paper-1"], "rankedIds": ["paper-1"],
+            "policy": "test", "effort": "low", "countKnown": False,
+        },
+        "tokenUsage": usage.to_dict(),
+    }
+    assert saved["text"] == "Answer"
+    assert isinstance(events[-1], RunCompleted)
+    assert events[-1].usage == usage
+    frame = SSEEncoder().encode(events[-1])
+    payload = json.loads(frame.split("data: ", 1)[1].split("\n", 1)[0])
+    assert payload["data"]["usage"] == usage.to_dict()
+    assert "usage" not in json.loads(
+        SSEEncoder().encode(RunCompleted(duration_ms=1)).split("data: ", 1)[1].split("\n", 1)[0]
+    )["data"]
 
 
 def test_authenticated_turn_persists_failed_on_client_disconnect(monkeypatch):
