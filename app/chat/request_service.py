@@ -220,8 +220,8 @@ def build_chat_turn_request(
     client_request_id = data.get("client_request_id")
     agent_run_id = data.get("agent_run_id")
     message_created_at = data.get("message_created_at")
-    effort = data.get("effort", "low")
-    effort = effort if effort in {"low", "medium", "high"} else "low"
+    effort = data.get("effort", "medium")
+    effort = effort if effort in {"low", "medium", "high"} else "medium"
     raw_model = data.get("model")
     if raw_model is None or raw_model == "":
         model = None

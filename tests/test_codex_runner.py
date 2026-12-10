@@ -242,12 +242,47 @@ def test_codex_runner_returns_selected_paper_evidence(monkeypatch):
     assert thread_params["ephemeral"] is True
     assert thread_params["sandbox"] == "read-only"
     assert turn_params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": True}
+    assert turn_params["effort"] == "low"
     assert "Earlier question" in turn_params["input"][0]["text"]
     assert any(isinstance(event, TextDelta) and "Grounded answer" in event.text for event in events)
     assert any(
         isinstance(event, AgentAction) and event.action == "get.selected_paper_evidence"
         for event in events
     )
+
+
+@pytest.mark.parametrize(
+    ("requested_effort", "expected_effort"),
+    [
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        (None, "medium"),
+        ("invalid", "medium"),
+    ],
+)
+def test_turn_start_receives_normalized_effort(
+    monkeypatch, requested_effort, expected_effort
+):
+    monkeypatch.setattr(
+        "service.selected_paper_tool.get_selected_paper_evidence",
+        lambda **_kwargs: {"papers": [], "returned_count": 0, "detailed_count": 0},
+    )
+    request = SimpleNamespace(
+        text="Hello",
+        history=[],
+        selected_paper_ids=[],
+        user_id="user-1",
+        chat_id="effort-test",
+        effort=requested_effort,
+        control=None,
+    )
+    fake = FakeCodex()
+
+    asyncio.run(collect(run(request, client=fake)))
+
+    turn_params = next(params for method, params in fake.requests if method == "turn/start")
+    assert turn_params["effort"] == expected_effort
 
 
 def test_conversation_reuses_one_codex_thread(tmp_path, monkeypatch):

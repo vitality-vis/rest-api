@@ -9,13 +9,51 @@ import sys
 from pathlib import Path
 
 import pytest
+from flask import Flask
 
 import config
+from app.api.user.config import app_config_bp
 from app.application import create_application
 from app.profiles import AppProfile, discover_capabilities, resolve_profile
 
 
 REST_API_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize(
+    ("runtime", "codex_model", "default_model", "resolved_model", "expected_chat_model"),
+    [
+        ("codex", "codex-override", "azure-default", "resolved", "codex-override"),
+        ("codex", "", "azure-default", "resolved", "azure-default"),
+        ("codex", "", "", "resolved", "resolved"),
+        ("codex", "", "", None, None),
+        ("v2", "codex-override", "azure-default", "resolved", "azure-default"),
+        ("v2", "codex-override", "", "resolved", None),
+    ],
+)
+def test_public_config_chat_model_and_efforts(
+    monkeypatch, runtime, codex_model, default_model, resolved_model, expected_chat_model
+):
+    monkeypatch.setattr(config, "CHAT_RUNTIME", runtime)
+    monkeypatch.setattr(config, "CODEX_MODEL", codex_model)
+    monkeypatch.setattr(config, "AZURE_OPENAI_DEFAULT_MODEL", default_model)
+    monkeypatch.setattr(config, "AZURE_OPENAI_AVAILABLE_MODELS", {"azure-default": "deployment"})
+    monkeypatch.setattr(config, "LIBRARY_PDF_MAX_BYTES", 12345)
+    monkeypatch.setattr("app.api.user.config.resolve_codex_model", lambda: resolved_model)
+    app = Flask(__name__)
+    app.register_blueprint(app_config_bp)
+
+    response = app.test_client().get("/getPublicConfig")
+
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "libraryPdfMaxBytes": 12345,
+        "availableModels": ["azure-default"],
+        "defaultModel": default_model or None,
+        "chatModel": expected_chat_model,
+        "defaultEffort": "medium",
+        "availableEfforts": ["low", "medium", "high"],
+    }
 
 
 def _fake_logger():

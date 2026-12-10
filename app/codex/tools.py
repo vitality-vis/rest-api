@@ -709,7 +709,7 @@ def _present_papers(
             ids=cumulative,
             ranked_ids=cumulative,
             policy="agent_curated",
-            effort=effort if effort in {"low", "medium", "high"} else "low",
+            effort=effort if effort in {"low", "medium", "high"} else "medium",
             count_known=True,
         )
     )

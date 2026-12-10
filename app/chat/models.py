@@ -53,7 +53,7 @@ class ChatTurnRequest:
     user_message_id: str | None = None
     assistant_message_id: str | None = None
     message_created_at: str | None = None
-    effort: ChatEffort = "low"
+    effort: ChatEffort = "medium"
     model: str | None = None
     message_context: dict[str, object] = field(default_factory=dict)
     guest_history: list[dict[str, str]] = field(default_factory=list)

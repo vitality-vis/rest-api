@@ -102,6 +102,15 @@ def test_build_chat_turn_request_requires_project_id():
     with pytest.raises(ChatValidationError, match="project_id is required"):
         build_chat_turn_request({"text": "Hi"})
 
+
+def test_chat_effort_defaults_to_medium():
+    data = {"text": "Hi", "project_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+
+    assert ChatTurnRequest(**data).effort == "medium"
+    assert build_chat_turn_request(data).effort == "medium"
+    assert build_chat_turn_request({**data, "effort": "invalid"}).effort == "medium"
+
+
 def test_build_chat_turn_request_rejects_empty_text():
     with pytest.raises(ChatValidationError, match="Please Input Your Text"):
         build_chat_turn_request({"text": "   ", "project_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"})

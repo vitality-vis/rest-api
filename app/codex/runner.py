@@ -103,6 +103,12 @@ async def _run_locked(
 ) -> AsyncIterator[object]:
     active = client or await get_shared_client()
     control = request.control if isinstance(request.control, RunControl) else None
+    requested_effort = getattr(request, "effort", None)
+    normalized_effort = (
+        requested_effort
+        if requested_effort in {"low", "medium", "high"}
+        else "medium"
+    )
     output: asyncio.Queue[object] = asyncio.Queue()
     candidates: dict[str, dict[str, object]] = {}
     presented_paper_ids: list[str] = []
@@ -127,7 +133,7 @@ async def _run_locked(
             selected_paper_groups=dict(
                 getattr(request, "selected_paper_groups", None) or {}
             ),
-            effort=str(request.effort or "low"),
+            effort=normalized_effort,
             call_id=str(params.get("callId") or params.get("itemId") or "tool"),
             tool=str(params.get("tool") or ""),
             arguments=params.get("arguments"),
@@ -160,6 +166,7 @@ async def _run_locked(
                     }
                 ],
                 "approvalPolicy": "never",
+                "effort": normalized_effort,
                 # thread/start uses kebab-case; turn/start sandboxPolicy uses camelCase.
                 # networkAccess stays on so Codex can offer hosted web search.
                 # The filesystem remains read-only.
@@ -179,7 +186,7 @@ async def _run_locked(
             "".join(answer_chunks),
             candidates=candidates,
             presented_paper_ids=presented_paper_ids,
-            effort=str(request.effort or "low"),
+            effort=normalized_effort,
         )
         if backfill is not None:
             yield backfill
@@ -429,7 +436,7 @@ def _papers_result_for_citation_backfill(
         ids=list(cumulative),
         ranked_ids=list(cumulative),
         policy="agent_curated",
-        effort=effort if effort in {"low", "medium", "high"} else "low",
+        effort=effort if effort in {"low", "medium", "high"} else "medium",
         count_known=True,
     )
 
