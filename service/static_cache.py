@@ -39,6 +39,55 @@ def _encode_http_payload(value: Any) -> HttpPayload:
     )
 
 
+def build_compact_umap_points(points: List[dict]) -> dict:
+    """Encode slim UMAP points as ordered, lossless columns."""
+    columns = {
+        "format": "columnar",
+        "sources": [],
+        "ids": [],
+        "titles": [],
+        "years": [],
+        "sourceIdx": [],
+        "x": [],
+        "y": [],
+    }
+    source_indexes = {}
+    for point in points:
+        source = point.get("Source") or ""
+        if source:
+            if source not in source_indexes:
+                source_indexes[source] = len(columns["sources"])
+                columns["sources"].append(source)
+            source_index = source_indexes[source]
+        else:
+            source_index = -1
+        umap = point.get("umap")
+        coordinates = umap if isinstance(umap, dict) else {}
+        columns["ids"].append(point.get("ID"))
+        columns["titles"].append(point.get("Title") or "")
+        columns["years"].append(point.get("Year"))
+        columns["sourceIdx"].append(source_index)
+        columns["x"].append(coordinates.get("x"))
+        columns["y"].append(coordinates.get("y"))
+    return columns
+
+
+def build_metadata_facets(metadata: dict) -> dict:
+    """Return the author and keyword labels needed for filter startup."""
+    def labels(summary):
+        return [
+            label
+            for entry in summary
+            if isinstance(entry, dict) and isinstance(entry.get("_id"), str)
+            if (label := entry["_id"].strip())
+        ]
+
+    return {
+        "authors": labels(metadata.get("authors_summary") or []),
+        "keywords": labels(metadata.get("keywords_summary") or []),
+    }
+
+
 class ZillizFingerprintError(RuntimeError):
     """A collection fingerprint could not be read from Zilliz."""
 
@@ -431,8 +480,14 @@ class CachedData:
     def _prepare_http_payloads(self):
         self._serialized_umap_ref = self.umap_points
         self._umap_http_payload = _encode_http_payload(self.umap_points)
+        self._compact_umap_http_payload = _encode_http_payload(
+            build_compact_umap_points(self.umap_points)
+        )
         self._serialized_metadata_ref = self.aggregated_metadata
         self._metadata_http_payload = _encode_http_payload(self.aggregated_metadata)
+        self._metadata_facets_http_payload = _encode_http_payload(
+            build_metadata_facets(self.aggregated_metadata)
+        )
 
     def get_umap_points_http_payload(self) -> HttpPayload:
         current = self.get_umap_points()
@@ -445,6 +500,18 @@ class CachedData:
         if current is self.__dict__.get("_serialized_metadata_ref") and "_metadata_http_payload" in self.__dict__:
             return self._metadata_http_payload
         return _encode_http_payload(current)
+
+    def get_compact_umap_points_http_payload(self) -> HttpPayload:
+        current = self.get_umap_points()
+        if current is self.__dict__.get("_serialized_umap_ref") and "_compact_umap_http_payload" in self.__dict__:
+            return self._compact_umap_http_payload
+        return _encode_http_payload(build_compact_umap_points(current))
+
+    def get_metadata_facets_http_payload(self) -> HttpPayload:
+        current = self.get_aggregated_metadata()
+        if current is self.__dict__.get("_serialized_metadata_ref") and "_metadata_facets_http_payload" in self.__dict__:
+            return self._metadata_facets_http_payload
+        return _encode_http_payload(build_metadata_facets(current))
 
     def _load_from_disk(self):
         snapshot = self._read_local_snapshot(

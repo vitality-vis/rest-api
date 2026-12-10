@@ -21,6 +21,8 @@ import pytest
 from service.static_cache import (
     CachedData,
     build_cache_mismatch_warning,
+    build_compact_umap_points,
+    build_metadata_facets,
     classify_row_count_change,
     fingerprints_match,
     get_aggregated_metadata,
@@ -48,6 +50,38 @@ def _patch_cache_paths(monkeypatch, meta_path, umap_path, fingerprint_path):
         "service.static_cache.config.cache_fingerprint_file_path",
         str(fingerprint_path),
     )
+
+
+def test_build_compact_umap_points_preserves_order_and_nulls():
+    points = [
+        {"ID": "one", "Title": "Café", "Year": 2024, "Source": "CHI", "umap": {"x": 0.1, "y": -0.2}},
+        {"ID": None, "Title": "", "Year": None, "Source": "", "umap": None},
+        {"ID": "three", "Title": "Third", "Year": 2023, "Source": "CHI", "umap": {"x": 0.0, "y": 1.5}},
+        {"ID": "four", "Source": None, "umap": {"x": None}},
+        {"ID": "five", "Source": "VIS", "umap": "invalid"},
+    ]
+
+    assert build_compact_umap_points(points) == {
+        "format": "columnar",
+        "sources": ["CHI", "VIS"],
+        "ids": ["one", None, "three", "four", "five"],
+        "titles": ["Café", "", "Third", "", ""],
+        "years": [2024, None, 2023, None, None],
+        "sourceIdx": [0, -1, 0, -1, 1],
+        "x": [0.1, None, 0.0, None, None],
+        "y": [-0.2, None, 1.5, None, None],
+    }
+
+
+def test_build_metadata_facets_trims_nonempty_string_ids():
+    metadata = {
+        "authors_summary": [{"_id": " José "}, {"_id": "  "}, {"_id": 42}, {}],
+        "keywords_summary": [{"_id": " visualization "}, {"_id": "AI"}],
+    }
+    assert build_metadata_facets(metadata) == {
+        "authors": ["José"], "keywords": ["visualization", "AI"]
+    }
+    assert build_metadata_facets({}) == {"authors": [], "keywords": []}
 
 
 def test_fingerprints_match_happy_and_mismatch():
@@ -302,6 +336,8 @@ def test_cached_data_prepares_compact_payloads_and_tracks_replacements():
     for value, payload in (
         (cache.get_umap_points(), cache.get_umap_points_http_payload()),
         (cache.get_aggregated_metadata(), cache.get_aggregated_metadata_http_payload()),
+        (build_compact_umap_points(cache.get_umap_points()), cache.get_compact_umap_points_http_payload()),
+        (build_metadata_facets(cache.get_aggregated_metadata()), cache.get_metadata_facets_http_payload()),
     ):
         expected = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         assert payload.json_bytes == expected
@@ -313,6 +349,11 @@ def test_cached_data_prepares_compact_payloads_and_tracks_replacements():
     cache.umap_points = [{"ID": "replaced"}]
     assert json.loads(cache.get_umap_points_http_payload().json_bytes) == [{"ID": "replaced"}]
     assert cache.get_umap_points_http_payload().etag != original.etag
+    assert json.loads(cache.get_compact_umap_points_http_payload().json_bytes)["ids"] == ["replaced"]
+    cache.aggregated_metadata = {"authors_summary": [{"_id": "New"}]}
+    assert json.loads(cache.get_metadata_facets_http_payload().json_bytes) == {
+        "authors": ["New"], "keywords": []
+    }
 
 
 def test_cached_data_payload_helpers_follow_monkeypatched_getters(monkeypatch):
@@ -323,6 +364,10 @@ def test_cached_data_payload_helpers_follow_monkeypatched_getters(monkeypatch):
 
     assert json.loads(cache.get_umap_points_http_payload().json_bytes) == [{"ID": "patched"}]
     assert json.loads(cache.get_aggregated_metadata_http_payload().json_bytes) == {"patched": True}
+    assert json.loads(cache.get_compact_umap_points_http_payload().json_bytes)["ids"] == ["patched"]
+    assert json.loads(cache.get_metadata_facets_http_payload().json_bytes) == {
+        "authors": [], "keywords": []
+    }
 
 
 def test_cached_data_empty_defaults_have_prepared_payloads(tmp_path, monkeypatch):
@@ -342,6 +387,8 @@ def test_cached_data_empty_defaults_have_prepared_payloads(tmp_path, monkeypatch
     assert cache.get_aggregated_metadata_http_payload().json_bytes == b"{}"
     assert cache.get_umap_points_http_payload() is cache._umap_http_payload
     assert cache.get_aggregated_metadata_http_payload() is cache._metadata_http_payload
+    assert cache.get_compact_umap_points_http_payload() is cache._compact_umap_http_payload
+    assert cache.get_metadata_facets_http_payload() is cache._metadata_facets_http_payload
 
 
 def test_cached_data_init_uses_local_when_stale_without_refresh(tmp_path, monkeypatch):

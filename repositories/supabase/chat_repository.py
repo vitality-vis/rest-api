@@ -60,16 +60,40 @@ def load_user_conversations(
         params={
             "user_id": f"eq.{_normalise_uuid(user_id)}",
             "project_id": f"eq.{project_id}",
-            "select": "id,project_id,title,is_closed,created_at,updated_at",
+            "select": "id,project_id,title,is_closed,created_at,updated_at,chat_messages(id,conversation_id,role,content,context,status,error_message,created_at)",
             "order": "updated_at.desc",
         },
     )
+    if conversations_response.status_code == 400:
+        conversations_response = _request(
+            "GET",
+            "chat_conversations",
+            params={
+                "user_id": f"eq.{_normalise_uuid(user_id)}",
+                "project_id": f"eq.{project_id}",
+                "select": "id,project_id,title,is_closed,created_at,updated_at",
+                "order": "updated_at.desc",
+            },
+        )
     if conversations_response.status_code != 200:
         raise ChatPersistenceError("Could not load chat conversations")
 
     conversations = conversations_response.json()
     if not conversations:
         return []
+    if all(isinstance(conversation.get("chat_messages"), list) for conversation in conversations):
+        return [
+            {
+                "id": conversation["id"],
+                "project_id": conversation["project_id"],
+                "title": conversation["title"],
+                "created_at": conversation["created_at"],
+                "updated_at": conversation["updated_at"],
+                "is_closed": conversation["is_closed"],
+                "messages": _sort_messages(conversation["chat_messages"]),
+            }
+            for conversation in conversations
+        ]
 
     conversation_ids = [_normalise_uuid(conversation["id"]) for conversation in conversations]
     messages_response = _request(

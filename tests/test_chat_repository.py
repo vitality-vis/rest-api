@@ -8,6 +8,7 @@ import pytest
 
 from repositories.supabase.chat_repository import (
     ChatMessageConflictError,
+    load_user_conversations,
     save_message,
 )
 
@@ -26,6 +27,85 @@ def _ids():
         "11111111-1111-1111-1111-111111111111",
         "22222222-2222-2222-2222-222222222222",
     )
+
+
+def _conversation(conversation_id, project_id):
+    return {
+        "id": conversation_id,
+        "project_id": project_id,
+        "title": "Chat",
+        "is_closed": False,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:01Z",
+    }
+
+
+def test_load_user_conversations_uses_embedded_messages_in_one_request(monkeypatch):
+    conversation_id, project_id = _ids()
+    user_id = "33333333-3333-3333-3333-333333333333"
+    messages = [
+        {"id": "c", "conversation_id": conversation_id, "role": "assistant", "created_at": "2026-01-01T00:00:01Z"},
+        {"id": "b", "conversation_id": conversation_id, "role": "user", "created_at": "2026-01-01T00:00:01Z"},
+        {"id": "a", "conversation_id": conversation_id, "role": "user", "created_at": "2026-01-01T00:00:00Z"},
+    ]
+    calls = []
+
+    def fake_request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return _Response(200, [
+            {**_conversation(conversation_id, project_id), "chat_messages": messages}
+        ])
+
+    monkeypatch.setattr("repositories.supabase.chat_repository._request", fake_request)
+    result = load_user_conversations(user_id=user_id, project_id=project_id)
+
+    assert len(calls) == 1
+    assert calls[0][0:2] == ("GET", "chat_conversations")
+    assert calls[0][2]["params"] == {
+        "user_id": f"eq.{user_id}",
+        "project_id": f"eq.{project_id}",
+        "select": "id,project_id,title,is_closed,created_at,updated_at,chat_messages(id,conversation_id,role,content,context,status,error_message,created_at)",
+        "order": "updated_at.desc",
+    }
+    assert result == [{
+        **_conversation(conversation_id, project_id),
+        "messages": [messages[2], messages[1], messages[0]],
+    }]
+
+
+@pytest.mark.parametrize("embedded_status", [200, 400])
+def test_load_user_conversations_falls_back_without_embedded_messages(
+    monkeypatch, embedded_status
+):
+    conversation_id, project_id = _ids()
+    user_id = "33333333-3333-3333-3333-333333333333"
+    conversation = _conversation(conversation_id, project_id)
+    message = {
+        "id": "a", "conversation_id": conversation_id,
+        "role": "user", "created_at": "2026-01-01T00:00:00Z",
+    }
+    calls = []
+
+    def fake_request(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        if len(calls) == 1:
+            payload = [conversation] if embedded_status == 200 else {"code": "PGRST200"}
+            return _Response(embedded_status, payload)
+        if path == "chat_conversations":
+            return _Response(200, [conversation])
+        return _Response(200, [message])
+
+    monkeypatch.setattr("repositories.supabase.chat_repository._request", fake_request)
+    result = load_user_conversations(user_id=user_id, project_id=project_id)
+
+    expected_paths = ["chat_conversations", "chat_messages"]
+    if embedded_status == 400:
+        expected_paths.insert(1, "chat_conversations")
+        assert calls[1][2]["params"]["select"] == "id,project_id,title,is_closed,created_at,updated_at"
+    assert [path for _, path, _ in calls] == expected_paths
+    assert calls[-1][2]["params"]["conversation_id"] == f"in.({conversation_id})"
+    assert result == [{**conversation, "messages": [message]}]
+
 
 def test_save_message_accepts_exact_duplicate(monkeypatch):
     conversation_id, message_id = _ids()

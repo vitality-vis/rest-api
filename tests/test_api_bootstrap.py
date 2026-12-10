@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import gzip
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -98,7 +99,10 @@ def corpus_client(monkeypatch):
     return app.test_client(), cache
 
 
-@pytest.mark.parametrize("path", ["/getUmapPoints", "/getMetaData"])
+@pytest.mark.parametrize("path", [
+    "/getUmapPoints", "/getMetaData",
+    "/getUmapPoints?format=compact", "/getMetaData?format=facets",
+])
 def test_corpus_cached_response_gzip_etag_and_conditional(corpus_client, path):
     client, _ = corpus_client
     plain = client.get(path)
@@ -123,13 +127,41 @@ def test_corpus_cached_response_gzip_etag_and_conditional(corpus_client, path):
     assert conditional.headers["Vary"] == "Accept-Encoding"
 
 
+def test_corpus_compact_formats_and_default_responses(corpus_client):
+    client, _ = corpus_client
+    assert client.get("/getUmapPoints").json == [{
+        "ID": "one", "Title": "Café", "Year": None, "Source": "", "umap": None,
+    }]
+    assert client.get("/getUmapPoints?format=compact").json == {
+        "format": "columnar", "sources": [], "ids": ["one"],
+        "titles": ["Café"], "years": [None], "sourceIdx": [-1],
+        "x": [None], "y": [None],
+    }
+    assert client.get("/getMetaData").json == {
+        "authors_summary": [{"_id": "José", "count": 1}],
+        "sources_summary": [], "keywords_summary": [],
+        "years_summary": [], "citation_counts": [],
+    }
+    assert client.get("/getMetaData?format=facets").json == {
+        "authors": ["José"], "keywords": [],
+    }
+
+
 def test_corpus_endpoints_follow_monkeypatched_getters(corpus_client, monkeypatch):
     client, cache = corpus_client
     monkeypatch.setattr(cache, "get_umap_points", lambda: [{"ID": "new"}])
-    monkeypatch.setattr(cache, "get_aggregated_metadata", lambda: {"new": True})
+    monkeypatch.setattr(cache, "get_aggregated_metadata", lambda: {
+        "authors_summary": [{"_id": "New"}], "new": True,
+    })
 
     assert client.get("/getUmapPoints").json == [{"ID": "new"}]
-    assert client.get("/getMetaData").json == {"new": True}
+    assert client.get("/getUmapPoints?format=compact").json["ids"] == ["new"]
+    assert client.get("/getMetaData").json == {
+        "authors_summary": [{"_id": "New"}], "new": True,
+    }
+    assert client.get("/getMetaData?format=facets").json == {
+        "authors": ["New"], "keywords": [],
+    }
 
 
 def test_metadata_empty_cache_uses_live_fallback(corpus_client, monkeypatch):
@@ -146,3 +178,29 @@ def test_metadata_empty_cache_uses_live_fallback(corpus_client, monkeypatch):
     assert response.status_code == 200
     assert response.json["authors_summary"] == []
     assert "Cache-Control" not in response.headers
+
+
+def test_metadata_facets_empty_cache_queries_only_needed_summaries(corpus_client, monkeypatch):
+    client, cache = corpus_client
+    cache.aggregated_metadata = {}
+    authors = Mock(return_value=[{"_id": " Alice ", "count": 2}])
+    keywords = Mock(return_value=[{"_id": " viz ", "count": 3}])
+    monkeypatch.setattr("app.api.public.corpus.zilliz.get_distinct_authors_with_counts", authors)
+    monkeypatch.setattr("app.api.public.corpus.zilliz.get_distinct_keywords_with_counts", keywords)
+    other_getters = []
+    for name in (
+        "get_distinct_sources_with_counts", "get_distinct_years_with_counts",
+        "get_distinct_citation_counts",
+    ):
+        getter = Mock()
+        monkeypatch.setattr(f"app.api.public.corpus.zilliz.{name}", getter)
+        other_getters.append(getter)
+
+    response = client.get("/getMetaData?format=facets")
+    assert response.status_code == 200
+    assert response.json == {"authors": ["Alice"], "keywords": ["viz"]}
+    assert "Cache-Control" not in response.headers
+    authors.assert_called_once_with()
+    keywords.assert_called_once_with()
+    for getter in other_getters:
+        getter.assert_not_called()
