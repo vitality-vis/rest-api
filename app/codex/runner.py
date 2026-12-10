@@ -564,8 +564,26 @@ async def _iter_turn_events(
                 yield replace(latest_usage, model=usage_model, provider=usage_provider)
             return
         if event == "failed":
-            raise RuntimeError("Codex could not complete this response.")
+            logger.warning("Codex turn failed notification: %s", item)
+            detail = _failed_turn_error_message(item)
+            raise RuntimeError(detail or "Codex could not complete this response.")
         yield event
+
+
+def _failed_turn_error_message(item: object) -> str:
+    """Extract a concise, user-visible error message from a failed turn notification."""
+    if not isinstance(item, dict):
+        return ""
+    params = item.get("params") if isinstance(item.get("params"), dict) else {}
+    turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+    for container in (turn.get("error"), params.get("error"), item.get("error")):
+        if isinstance(container, dict):
+            msg = container.get("message")
+            if isinstance(msg, str) and msg.strip():
+                return msg.strip()[:300]
+        elif isinstance(container, str) and container.strip():
+            return container.strip()[:300]
+    return ""
 
 
 def _web_search_query(item: dict[str, Any]) -> str:
