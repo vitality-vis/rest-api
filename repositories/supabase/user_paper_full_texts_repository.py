@@ -44,6 +44,19 @@ def get_user_paper_full_text(*, user_id: str, paper_id: str) -> dict[str, object
     return rows[0] if rows else None
 
 
+def set_user_paper_storage_path(*, user_id: str, paper_id: str, storage_path: str,
+                                expected_updated_at: str) -> bool:
+    """Attach an upload only if the full-text row has not been replaced."""
+    response = _request("PATCH", "user_paper_full_texts",
+        params={"user_id": f"eq.{user_id}", "paper_id": f"eq.{paper_id}",
+                "updated_at": f"eq.{expected_updated_at}", "storage_path": "is.null"},
+        headers={"Prefer": "return=representation"},
+        json={"storage_path": storage_path})
+    if response.status_code != 200:
+        raise UserPaperFullTextsPersistenceError("Could not attach uploaded PDF storage path")
+    return len(_rows(response)) == 1
+
+
 def get_user_paper_full_texts_for_papers(*, user_id: str, paper_ids: list[str],
                                          include_full_text: bool = True) -> list[dict[str, object]]:
     if not paper_ids:

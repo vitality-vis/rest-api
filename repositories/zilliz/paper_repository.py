@@ -266,6 +266,20 @@ def find_corpus_dois(dois: List[str]) -> set[str]:
     return set(find_corpus_papers_by_dois(dois))
 
 
+def find_corpus_papers_by_title(title: str) -> list[dict[str, Any]]:
+    """Fetch exact-title candidates for a final normalized-title comparison."""
+    try:
+        return _client().query(
+            collection_name=config.PAPER_COLLECTION,
+            filter=f"title == {_milvus_literal(title)}",
+            output_fields=["paper_uid", "title"],
+            limit=20,
+        ) or []
+    except Exception as error:
+        logging.error("Error looking up corpus title: %s", error, exc_info=True)
+        raise RepositoryUnavailableError("Zilliz title lookup failed.") from error
+
+
 def get_embeddings_by_ids(paper_ids: List[str]) -> List[Dict[str, Any]]:
     """Fetch stored embeddings for seed papers, without applying search filters."""
     if not paper_ids:

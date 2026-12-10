@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from threading import Thread
 
 import config
 from repositories.supabase.storage_repository import (
@@ -11,7 +12,7 @@ from repositories.supabase.storage_repository import (
 )
 from repositories.supabase.user_paper_full_texts_repository import (
     UserPaperFullTextsPersistenceError, delete_user_paper_full_text,
-    get_user_paper_full_text, upsert_user_paper_full_text,
+    get_user_paper_full_text, set_user_paper_storage_path, upsert_user_paper_full_text,
 )
 from repositories.supabase.user_papers_repository import (
     UserPapersPersistenceError, update_user_paper_index_state,
@@ -38,18 +39,26 @@ def parse_pdf_bytes(pdf_bytes: bytes) -> tuple[str, int]:
             page_count = len(document)
     except Exception as error:
         raise LibraryIndexError("This PDF could not be read. Please upload a valid PDF.") from error
+    text = format_pdf_pages(pages)
+    return text, page_count
+
+
+def format_pdf_pages(pages: list[str]) -> str:
     text = "\n\n".join(f"[Page {number}]\n{page.strip()}" for number, page in enumerate(pages, 1))
     text = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", text).strip()
     if not text or not any(page.strip() for page in pages):
         raise LibraryIndexError("This PDF contains no readable text.")
-    return text, page_count
+    return text
 
 
 def store_uploaded_paper(*, user_id: str, paper_id: str, pdf_bytes: bytes,
                          filename: str, metadata_snapshot: dict[str, object] | None,
                          create_if_missing: bool = True,
-                         preserve_metadata_snapshot: bool = False) -> dict[str, object]:
-    full_text, page_count = parse_pdf_bytes(pdf_bytes)
+                         preserve_metadata_snapshot: bool = False,
+                         full_text: str | None = None, page_count: int | None = None,
+                         background_storage: bool = False) -> dict[str, object]:
+    if full_text is None or page_count is None:
+        full_text, page_count = parse_pdf_bytes(pdf_bytes)
     try:
         previous = get_user_paper_full_text(user_id=user_id, paper_id=paper_id)
     except UserPaperFullTextsPersistenceError as error:
@@ -58,7 +67,8 @@ def store_uploaded_paper(*, user_id: str, paper_id: str, pdf_bytes: bytes,
     paper_hash = hashlib.sha256(paper_id.encode("utf-8")).hexdigest()[:32]
     content_hash = hashlib.sha256(pdf_bytes).hexdigest()[:16]
     target_path = f"{user_id}/{paper_hash}-{content_hash}.pdf"
-    if len(pdf_bytes) <= config.LIBRARY_PDF_STORAGE_MAX_BYTES:
+    should_upload = len(pdf_bytes) <= config.LIBRARY_PDF_STORAGE_MAX_BYTES
+    if should_upload and not background_storage:
         try:
             upload_pdf_bytes(target_path, pdf_bytes)
             storage_path = target_path
@@ -66,7 +76,7 @@ def store_uploaded_paper(*, user_id: str, paper_id: str, pdf_bytes: bytes,
             logging.warning("PDF storage upload failed; retaining parsed text only: %s", error)
     fulltext_saved = False
     try:
-        upsert_user_paper_full_text(user_id=user_id, paper_id=paper_id, full_text=full_text,
+        saved_fulltext = upsert_user_paper_full_text(user_id=user_id, paper_id=paper_id, full_text=full_text,
             page_count=page_count, char_count=len(full_text), filename=filename,
             storage_path=storage_path, pdf_size_bytes=len(pdf_bytes))
         fulltext_saved = True
@@ -100,7 +110,28 @@ def store_uploaded_paper(*, user_id: str, paper_id: str, pdf_bytes: bytes,
             except StorageRepositoryError as rollback_error:
                 logging.warning("Could not clean up failed PDF upload at %s: %s", storage_path, rollback_error)
         raise LibraryIndexPersistenceError("Could not save the uploaded paper. Please try again.") from error
-    if (
+    previous_path = (previous or {}).get("storage_path")
+    if background_storage and should_upload:
+        def upload_in_background() -> None:
+            try:
+                upload_pdf_bytes(target_path, pdf_bytes)
+                if not set_user_paper_storage_path(
+                    user_id=user_id, paper_id=paper_id, storage_path=target_path,
+                    expected_updated_at=str(saved_fulltext["updated_at"]),
+                ):
+                    logging.warning("PDF upload completed after full text changed for paper %s", paper_id)
+                    return
+                if (isinstance(previous_path, str) and previous_path.startswith(f"{user_id}/")
+                        and previous_path != target_path):
+                    delete_storage_object(previous_path)
+            except Exception:
+                logging.exception("Background PDF storage upload failed for paper %s", paper_id)
+
+        try:
+            Thread(target=upload_in_background, daemon=True, name="library-pdf-storage").start()
+        except Exception:
+            logging.exception("Could not start background PDF storage upload for paper %s", paper_id)
+    elif (
         previous
         and isinstance(previous.get("storage_path"), str)
         and previous["storage_path"].startswith(f"{user_id}/")

@@ -47,6 +47,8 @@ from service.fulltext import (
     detach_user_paper_file, store_uploaded_paper,
 )
 from service.paper_registry import LibraryPaperResolutionError, resolve_library_rows
+from service.pdf_ingest import extract_pdf_content, find_matching_paper
+from repositories.zilliz.paper_repository import RepositoryUnavailableError
 
 
 library_bp = Blueprint("library", __name__)
@@ -636,6 +638,71 @@ def post_library_papers_import(project_id: str):
         )
 
     return jsonify({"results": sorted(results, key=lambda result: int(result["index"]))})
+
+
+@library_bp.route("/projects/<project_id>/library/papers/ingest-pdf", methods=["POST"])
+@cross_origin()
+def post_library_paper_ingest_pdf(project_id: str):
+    user_id, error_response = _require_authenticated_user_id()
+    if error_response is not None:
+        return error_response
+    project, project_error = _resolve_project(user_id=user_id, project_id=project_id)
+    if project_error is not None:
+        return project_error
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        return jsonify({"error": "file is required"}), 400
+    spooled = None
+    try:
+        spooled, _, filename = _read_and_validate_pdf(upload, _pdf_max_bytes())
+        pdf_bytes = spooled.read()
+        metadata, full_text, page_count = extract_pdf_content(pdf_bytes, filename)
+        library_rows = list_user_papers(user_id=user_id)
+        match = find_matching_paper(metadata, library_rows)
+        if match:
+            paper_id, paper_metadata, imported = match
+            existing = next((row for row in library_rows if str(row.get("paper_id")) == paper_id), None)
+            if existing is None:
+                snapshot = _validate_metadata_snapshot(paper_metadata, paper_id)
+                asset, _ = save_user_paper(user_id=user_id, paper_id=paper_id,
+                                           metadata_snapshot=snapshot)
+            else:
+                asset = existing
+            status = "matched"
+        else:
+            paper_id = f"user:{uuid4()}"
+            paper_metadata = {"ID": paper_id, **metadata}
+            persisted = import_user_papers(user_id=user_id, papers=[{
+                "index": 0, "paper_id": paper_id, "metadata_snapshot": paper_metadata,
+                "metadata_raw": None,
+            }])
+            if not persisted:
+                raise UserPapersPersistenceError("PDF import returned no paper")
+            asset = persisted[0]
+            imported = True
+            status = "imported"
+        _add_memberships(user_id=user_id, project_id=str(project["id"]), papers=[asset])
+        stored = store_uploaded_paper(
+            user_id=user_id, paper_id=paper_id, pdf_bytes=pdf_bytes, filename=filename,
+            metadata_snapshot=None, create_if_missing=False,
+            preserve_metadata_snapshot=imported, full_text=full_text,
+            page_count=page_count, background_storage=True,
+        )
+        return jsonify({"status": status, "paper": paper_metadata, "file": _file_response(stored)})
+    except UnsupportedMediaType as error:
+        return Response(str(error), status=415, mimetype="text/plain")
+    except PayloadTooLarge as error:
+        return Response(str(error), status=413, mimetype="text/plain")
+    except (UserPapersPersistenceError, ProjectPapersPersistenceError,
+            LibraryIndexPersistenceError, LibraryPaperResolutionError,
+            RepositoryUnavailableError) as error:
+        current_app.logger.error("Could not ingest library PDF: %s", error)
+        return Response("Library is unavailable", status=503, mimetype="text/plain")
+    except (ValueError, LibraryIndexError) as error:
+        return Response(str(error), status=422, mimetype="text/plain")
+    finally:
+        if spooled is not None:
+            spooled.close()
 
 
 @library_bp.route("/projects/<project_id>/library/papers/<path:paper_id>/saved", methods=["PUT"])

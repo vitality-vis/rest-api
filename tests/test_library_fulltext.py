@@ -193,6 +193,84 @@ def test_pdf_storage_threshold_keeps_text_in_both_cases(monkeypatch):
     assert saved[1]["storage_path"] is None
 
 
+def test_background_storage_saves_text_before_upload(monkeypatch):
+    from service import fulltext as upload
+    calls = []
+    pending = []
+
+    class DeferredThread:
+        def __init__(self, *, target, daemon, name):
+            assert daemon is True
+            pending.append(target)
+
+        def start(self):
+            calls.append("thread_started")
+
+    monkeypatch.setattr(upload, "Thread", DeferredThread)
+    monkeypatch.setattr(upload, "parse_pdf_bytes", lambda data: pytest.fail("PDF was parsed twice"))
+    monkeypatch.setattr(upload, "get_user_paper_full_text", lambda **kw: None)
+    monkeypatch.setattr(upload, "upsert_user_paper_full_text",
+                        lambda **kw: calls.append(("text", kw)) or {"updated_at": "2026-12-10T00:00:00Z"})
+    monkeypatch.setattr(upload, "upsert_user_paper_file",
+                        lambda **kw: calls.append("paper") or {"paper_id": "p1"})
+    monkeypatch.setattr(upload, "update_user_paper_index_state",
+                        lambda **kw: calls.append("index") or {"paper_id": "p1"})
+    monkeypatch.setattr(upload, "upload_pdf_bytes", lambda path, data: calls.append(("upload", path, data)))
+    monkeypatch.setattr(upload, "set_user_paper_storage_path",
+                        lambda **kw: calls.append(("path", kw)) or True)
+    monkeypatch.setattr(upload.config, "LIBRARY_PDF_STORAGE_MAX_BYTES", 100)
+
+    result = upload.store_uploaded_paper(
+        user_id="u", paper_id="p1", pdf_bytes=b"pdf", filename="a.pdf",
+        metadata_snapshot=None, full_text="parsed text", page_count=2,
+        background_storage=True,
+    )
+    assert result["paper_id"] == "p1"
+    assert [item[0] if isinstance(item, tuple) else item for item in calls] == [
+        "text", "paper", "index", "thread_started"]
+    assert calls[0][1]["full_text"] == "parsed text"
+    assert calls[0][1]["storage_path"] is None
+    pending[0]()
+    assert calls[-2][0] == "upload"
+    assert calls[-1][0] == "path"
+    assert calls[-1][1]["expected_updated_at"] == "2026-12-10T00:00:00Z"
+
+
+def test_background_storage_failure_does_not_block_saved_text(monkeypatch, caplog):
+    from service import fulltext as upload
+    pending = []
+
+    class DeferredThread:
+        def __init__(self, *, target, daemon, name):
+            pending.append(target)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(upload, "Thread", DeferredThread)
+    monkeypatch.setattr(upload, "get_user_paper_full_text", lambda **kw: None)
+    monkeypatch.setattr(upload, "upsert_user_paper_full_text",
+                        lambda **kw: {"updated_at": "2026-12-10T00:00:00Z"})
+    monkeypatch.setattr(upload, "upsert_user_paper_file", lambda **kw: {"paper_id": "p1"})
+    monkeypatch.setattr(upload, "update_user_paper_index_state", lambda **kw: {"paper_id": "p1"})
+    monkeypatch.setattr(upload.config, "LIBRARY_PDF_STORAGE_MAX_BYTES", 100)
+
+    def failed_upload(path, data):
+        raise upload.StorageRepositoryError("unavailable")
+
+    monkeypatch.setattr(upload, "upload_pdf_bytes", failed_upload)
+    monkeypatch.setattr(upload, "set_user_paper_storage_path",
+                        lambda **kw: pytest.fail("Storage path must not be set after upload failure"))
+    result = upload.store_uploaded_paper(
+        user_id="u", paper_id="p1", pdf_bytes=b"pdf", filename="a.pdf",
+        metadata_snapshot=None, full_text="text", page_count=1,
+        background_storage=True,
+    )
+    pending[0]()
+    assert result["paper_id"] == "p1"
+    assert "Background PDF storage upload failed" in caplog.text
+
+
 @pytest.mark.parametrize("previous,failed_write", [
     (None, "upsert_user_paper_file"),
     (None, "update_user_paper_index_state"),
