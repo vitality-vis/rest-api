@@ -16,7 +16,8 @@ import requests
 
 from app.api.public import papers as papers_module
 from app.wsgi import create_flask_app
-from model.paper import SearchResult
+from model.paper import PaperFilters, SearchResult
+from repositories.zilliz.query_expressions import build_paper_query_expr
 
 
 @pytest.fixture(scope="session")
@@ -358,6 +359,7 @@ def test_default_first_page_expires(papers_client, monkeypatch):
     {"keyword": ["viz"]}, {"min_year": 2020}, {"max_year": 2024},
     {"min_citation_counts": 1}, {"max_citation_counts": 5},
     {"id_list": ["one"]}, {"search_mode": "exact"},
+    {"full_paper": True}, {"full_paper": False},
 ])
 def test_filtered_or_later_page_bypasses_cache(papers_client, monkeypatch, extra):
     calls = []
@@ -370,3 +372,57 @@ def test_filtered_or_later_page_bypasses_cache(papers_client, monkeypatch, extra
     assert papers_client.post("/getPapers", json=request_body).json["total"] == 1
     assert papers_client.post("/getPapers", json=request_body).json["total"] == 2
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(True, "full_paper == true"), (False, "full_paper == false"), (None, 'paper_uid != ""')],
+)
+def test_full_paper_query_expression(value, expected):
+    assert build_paper_query_expr(PaperFilters(full_paper=value)) == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "value", "expected"),
+    [("get", "true", True), ("get", "false", False), ("get", "", None),
+     ("post", True, True), ("post", False, False)],
+)
+def test_get_papers_full_paper_input(papers_client, monkeypatch, method, value, expected):
+    seen = []
+    monkeypatch.setattr(
+        papers_module,
+        "search",
+        lambda query: (seen.append(query.full_paper) or SearchResult(papers=[], total=0)),
+    )
+    if method == "get":
+        response = papers_client.get("/getPapers", query_string={"full_paper": value})
+    else:
+        response = papers_client.post("/getPapers", json={"full_paper": value})
+    assert response.status_code == 200
+    assert seen == [expected]
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_full_paper_bypasses_warm_default_cache(papers_client, monkeypatch, value):
+    seen = []
+    monkeypatch.setattr(
+        papers_module,
+        "search",
+        lambda query: (seen.append(query.full_paper) or SearchResult(papers=[], total=len(seen))),
+    )
+    assert papers_client.post("/getPapers", json={}).json["total"] == 1
+    assert papers_client.get("/getPapers", query_string={"full_paper": str(value).lower()}).json["total"] == 2
+    assert seen == [None, value]
+
+
+@pytest.mark.parametrize("value", [True, False, ""])
+def test_get_similar_papers_full_paper_input(papers_client, monkeypatch, value):
+    seen = []
+    monkeypatch.setattr(
+        papers_module,
+        "find_similar_by_papers",
+        lambda query: (seen.append(query.full_paper) or SearchResult(papers=[])),
+    )
+    response = papers_client.post("/getSimilarPapers", json={"seed_ids": ["seed"], "full_paper": value})
+    assert response.status_code == 200
+    assert seen == [None if value == "" else value]

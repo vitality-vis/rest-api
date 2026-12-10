@@ -18,6 +18,7 @@ class PaperFilters(BaseModel):
     id_list: Optional[List[str]] = None
     min_citation_counts: Optional[int] = None
     max_citation_counts: Optional[int] = None
+    full_paper: Optional[bool] = None
 
 
 class SearchRequest(PaperFilters):

@@ -47,7 +47,7 @@ def _is_default_first_page(query: SearchRequest) -> bool:
         "search_query", "title", "abstract", "author", "source", "keyword", "id_list",
     )
     numeric_filters = (
-        "min_year", "max_year", "min_citation_counts", "max_citation_counts",
+        "min_year", "max_year", "min_citation_counts", "max_citation_counts", "full_paper",
     )
     return (
         query.offset == 0
@@ -63,6 +63,11 @@ def _bounded_int(value, *, default: int, minimum: int, maximum: int) -> int:
     except (TypeError, ValueError):
         return default
     return min(max(parsed, minimum), maximum)
+
+
+def _optional_bool_input(value):
+    """Let Pydantic parse boolean values while treating a blank input as unset."""
+    return None if isinstance(value, str) and not value.strip() else value
 
 
 @papers_bp.route("/getPapers", methods=["GET", "POST"])
@@ -84,6 +89,7 @@ def get_papers():
             max_year=input_payload.get("max_year"),
             min_citation_counts=input_payload.get("min_citation_counts"),
             max_citation_counts=input_payload.get("max_citation_counts"),
+            full_paper=_optional_bool_input(input_payload.get("full_paper")),
             id_list=input_payload.get("id_list"),
             offset=_bounded_int(input_payload.get("offset"), default=0, minimum=0, maximum=2**31 - 1),
             limit=_bounded_int(
@@ -154,6 +160,7 @@ def get_similar_papers():
             max_year=input_payload.get("max_year"),
             min_citation_counts=input_payload.get("min_citation_counts"),
             max_citation_counts=input_payload.get("max_citation_counts"),
+            full_paper=_optional_bool_input(input_payload.get("full_paper")),
             id_list=input_payload.get("id_list"),
         )
     except ValidationError as error:

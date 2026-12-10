@@ -307,6 +307,8 @@ def build_paper_query_expr(
         parts.append(f"citation_count >= {int(filters.min_citation_counts)}")
     if filters.max_citation_counts is not None:
         parts.append(f"citation_count <= {int(filters.max_citation_counts)}")
+    if filters.full_paper is not None:
+        parts.append(f"full_paper == {str(filters.full_paper).lower()}")
     if filters.id_list:
         parts.append(ids_to_expr([str(paper_id) for paper_id in filters.id_list]))
 
