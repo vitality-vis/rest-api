@@ -43,11 +43,11 @@ def test_scoped_tags_only_update_membership(client):
     assert response.status_code == 200
     membership.assert_called_once_with(user_id="user-1", project_id="project-1", user_paper_id="asset-1", tags=["x"])
 
-def test_permanent_delete_guard_precedes_azure_side_effects(client):
-    with patch("app.api.user.library.verify_access_token", return_value="user-1"), patch("app.api.user.library.get_user_paper", return_value=ASSET), patch("app.api.user.library.has_any_membership", return_value=True), patch("app.api.user.library.detach_user_paper_file") as detach, patch("app.api.user.library.delete_azure_file") as azure:
+def test_permanent_delete_guard_precedes_storage_side_effects(client):
+    with patch("app.api.user.library.verify_access_token", return_value="user-1"), patch("app.api.user.library.get_user_paper", return_value=ASSET), patch("app.api.user.library.has_any_membership", return_value=True), patch("app.api.user.library.detach_user_paper_file") as detach:
         response = client.delete("/library/papers/paper-1", headers=auth())
     assert response.status_code == 409
-    detach.assert_not_called(); azure.assert_not_called()
+    detach.assert_not_called()
 
 def test_scoped_import_checks_project_and_adds_membership(client):
     persisted = [{**ASSET, "paper_id": import_item()["paper"]["ID"]}]
@@ -64,3 +64,37 @@ def test_import_without_membership_still_requires_owned_project(client):
         response = client.post("/projects/project-1/library/papers/import", headers=auth(), json={"items": [import_item()], "also_save": False})
     assert response.status_code == 200
     project.assert_called_once(); add.assert_not_called()
+
+
+@pytest.mark.parametrize("file_state", [
+    {"vs_file_status": "failed", "azure_file_id": "file-1"},
+    {"vs_file_status": "pending", "azure_file_id": None},
+    {"vs_file_status": None, "azure_file_id": None},
+])
+def test_delete_file_cleans_up_partial_upload(client, file_state):
+    paper = {**ASSET, **file_state}
+    with patch("app.api.user.library.verify_access_token", return_value="user-1"), \
+         patch("app.api.user.library.get_user_paper", return_value=paper), \
+         patch("app.api.user.library.get_user_paper_full_text", return_value={"full_text": "text"}) as full_text, \
+         patch("app.api.user.library.has_any_membership", return_value=False), \
+         patch("app.api.user.library.detach_user_paper_file") as detach, \
+         patch("app.api.user.library.clear_user_paper_file") as clear:
+        response = client.delete("/library/papers/paper-1/file", headers=auth())
+    assert response.status_code == 204
+    if file_state["vs_file_status"] is None:
+        full_text.assert_called_once()
+    else:
+        full_text.assert_not_called()
+    detach.assert_called_once_with(user_id="user-1", paper=paper)
+    clear.assert_called_once_with(user_id="user-1", paper_id="paper-1")
+
+
+def test_delete_file_returns_404_when_no_file_state_or_full_text(client):
+    paper = {**ASSET, "vs_file_status": None, "azure_file_id": None}
+    with patch("app.api.user.library.verify_access_token", return_value="user-1"), \
+         patch("app.api.user.library.get_user_paper", return_value=paper), \
+         patch("app.api.user.library.get_user_paper_full_text", return_value=None), \
+         patch("app.api.user.library.detach_user_paper_file") as detach:
+        response = client.delete("/library/papers/paper-1/file", headers=auth())
+    assert response.status_code == 404
+    detach.assert_not_called()

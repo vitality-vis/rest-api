@@ -84,10 +84,16 @@ def mcp_allowed_origins() -> list[str]:
 
 # === Library PDF uploads ===
 # This is safe to expose through the public bootstrap config: it is a UI limit,
-# not an Azure credential or endpoint. 100 MiB is the default when unset.
+# not an Azure credential or endpoint. 50 MiB is the default when unset.
 LIBRARY_PDF_MAX_BYTES = _positive_int_environment_value(
-    "LIBRARY_PDF_MAX_BYTES", 100 * 1024 * 1024
+    "LIBRARY_PDF_MAX_BYTES", 50 * 1024 * 1024
 )
+LIBRARY_PDF_STORAGE_MAX_BYTES = _positive_int_environment_value(
+    "LIBRARY_PDF_STORAGE_MAX_BYTES", 15 * 1024 * 1024
+)
+SUPABASE_PDF_STORAGE_BUCKET = os.environ.get(
+    "SUPABASE_PDF_STORAGE_BUCKET", "user-paper-pdfs"
+).strip() or "user-paper-pdfs"
 
 # === File path settings ===
 meta_data_file_path = os.path.join(PROJ_ROOT_DIR, 'data/meta_data.json')
@@ -197,6 +203,7 @@ def resolve_chat_deployment(model: str | None = None) -> str:
 
 # === Zilliz paper collection schema ===
 PAPER_COLLECTION = "paper_prod"
+ZILLIZ_FULL_TEXT_COLLECTION = os.getenv("ZILLIZ_FULL_TEXT_COLLECTION", "paper_full")
 
 # === Paper embedding (Azure OpenAI Embeddings API; checked on vector request) ===
 PAPER_EMBEDDING_MODEL = EMBED.TEXT_EMBEDDING_3_SMALL

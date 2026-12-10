@@ -179,57 +179,20 @@ DYNAMIC_TOOLS = [
             "additionalProperties": False,
         },
     },
-    {
-        "type": "function",
-        "name": "search_library_full_text",
-        "description": (
-            "Search user-uploaded library PDFs for passages relevant to a query. "
-            "Searches the user's library vector store, then keeps only chunks from "
-            "requested/selected papers that have completed full-text indexing. "
-            "Use when abstracts are insufficient and you have a concrete question. "
-            "Returns evidence chunks only; you write the answer yourself."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "paper_ids": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "minItems": 1,
-                    "maxItems": 40,
-                },
-                "group": {
-                    "type": "string",
-                    "description": "Named current-selection group such as library or map; use all for the union.",
-                },
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
-            },
-            "required": ["query"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "type": "function",
-        "name": "get_selected_paper_full_text",
-        "description": (
-            "Read bounded parsed full text for one selected paper with an uploaded "
-            "PDF. Use for single-paper close reading when you need contiguous text "
-            "rather than query-retrieved chunks. Paginate with offset when has_more "
-            "is true. Returns evidence only; you write the answer yourself."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "paper_id": {"type": "string"},
-                "offset": {"type": "integer", "minimum": 0},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 40},
-                "max_chars": {"type": "integer", "minimum": 500, "maximum": 24000},
-            },
-            "required": ["paper_id"],
-            "additionalProperties": False,
-        },
-    },
+    *[
+        {
+            "type": "function", "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": properties,
+                            "required": required, "additionalProperties": False},
+        }
+        for name, description, properties, required in [
+            ("get_paper_full_text_outline", "Return the full-text outline for any accessible corpus or current user/project paper ID, including papers from prior turns or search results.", {"paper_id":{"type":"string"}}, ["paper_id"]),
+            ("grep_paper_full_text", "Search full text by regex or literal fallback. Explicit paper_ids may be any accessible corpus or current user/project papers; omitted or empty paper_ids searches only the current selection, optionally filtered by group.", {"pattern":{"type":"string"},"paper_ids":{"type":"array","items":{"type":"string"}},"group":{"type":"string"},"context_lines":{"type":"integer"},"max_matches":{"type":"integer"}}, ["pattern"]),
+            ("read_paper_full_text", "Read numbered full-text lines for any accessible corpus or current user/project paper ID, including papers from prior turns or search results.", {"paper_id":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"},"max_chars":{"type":"integer"}}, ["paper_id"]),
+            ("view_paper_page", "Render an uploaded PDF page for any accessible current user/project paper ID when raw PDF storage is available.", {"paper_id":{"type":"string"},"page":{"type":"integer","minimum":1}}, ["paper_id","page"]),
+        ]
+    ],
 ]
 
 
@@ -315,22 +278,9 @@ def execute_tool(
                 selected_paper_ids=selected_paper_ids,
                 selected_paper_groups=selected_paper_groups,
             )
-        elif tool == "search_library_full_text":
-            result = _search_library_full_text(
-                payload,
-                user_id=user_id,
-                project_id=project_id,
-                selected_paper_ids=selected_paper_ids,
-                selected_paper_groups=selected_paper_groups,
-            )
-        elif tool == "get_selected_paper_full_text":
-            result = _get_selected_paper_full_text(
-                payload,
-                user_id=user_id,
-                project_id=project_id,
-                selected_paper_ids=selected_paper_ids,
-                selected_paper_groups=selected_paper_groups,
-            )
+        elif tool in {"get_paper_full_text_outline", "grep_paper_full_text", "read_paper_full_text", "view_paper_page"}:
+            result = _fulltext_tool(tool, payload, user_id=user_id, project_id=project_id,
+                selected_paper_ids=selected_paper_ids, selected_paper_groups=selected_paper_groups)
         else:
             result = tool_result(f"{tool} is not available.", success=False)
     except Exception as error:
@@ -842,79 +792,29 @@ def _get_selected_paper_evidence(
     return tool_result(json.dumps(evidence, ensure_ascii=False), success=True)
 
 
-def _search_library_full_text(
-    payload: dict[str, Any],
-    *,
-    user_id: str | None,
-    project_id: str | None,
-    selected_paper_ids: list[str],
-    selected_paper_groups: dict[str, list[str]] | None,
-) -> dict[str, object]:
-    from service.library_fulltext import (
-        LibraryFulltextError,
-        LibrarySearchRequest,
-        search_library_full_text,
-    )
-
-    requested_ids = payload.get("paper_ids")
-    paper_ids = (
-        [str(item).strip() for item in requested_ids if str(item).strip()]
-        if isinstance(requested_ids, list)
-        else None
-    )
+def _fulltext_tool(tool: str, payload: dict[str, Any], *, user_id: str | None,
+                   project_id: str | None, selected_paper_ids: list[str],
+                   selected_paper_groups: dict[str, list[str]] | None) -> dict[str, object]:
+    from service import library_fulltext as service
+    common = {"user_id": user_id, "project_id": project_id, "selected_paper_ids": selected_paper_ids}
+    pid = str(payload.get("paper_id") or "")
     try:
-        evidence = search_library_full_text(
-            user_id=user_id,
-            project_id=project_id,
-            selected_paper_ids=selected_paper_ids,
-            selected_paper_groups=selected_paper_groups,
-            request=LibrarySearchRequest(
-                query=str(payload.get("query") or ""),
-                paper_ids=paper_ids,
-                group=str(payload.get("group") or "all"),
-                limit=payload.get("limit"),
-            ),
-        )
-    except LibraryFulltextError as error:
+        if tool == "get_paper_full_text_outline":
+            result = service.get_paper_full_text_outline(**common, paper_id=pid)
+        elif tool == "grep_paper_full_text":
+            result = service.grep_paper_full_text(**common, selected_paper_groups=selected_paper_groups,
+                pattern=str(payload.get("pattern") or ""), paper_ids=payload.get("paper_ids"),
+                group=str(payload.get("group") or "all"), context_lines=payload.get("context_lines",2),
+                max_matches=payload.get("max_matches",30))
+        elif tool == "read_paper_full_text":
+            result = service.read_paper_full_text(**common, paper_id=pid,
+                start_line=payload.get("start_line",1), end_line=payload.get("end_line",160),
+                max_chars=payload.get("max_chars",16000))
+        else:
+            return service.view_paper_page(**common, paper_id=pid, page=payload.get("page",0))
+    except (service.LibraryFulltextError, TypeError, ValueError) as error:
         return tool_result(str(error), success=False)
-    return tool_result(json.dumps(evidence, ensure_ascii=False), success=True)
-
-
-def _get_selected_paper_full_text(
-    payload: dict[str, Any],
-    *,
-    user_id: str | None,
-    project_id: str | None,
-    selected_paper_ids: list[str],
-    selected_paper_groups: dict[str, list[str]] | None,
-) -> dict[str, object]:
-    from service.library_fulltext import (
-        LibraryContentRequest,
-        LibraryFulltextError,
-        get_selected_paper_full_text,
-    )
-
-    try:
-        evidence = get_selected_paper_full_text(
-            user_id=user_id,
-            project_id=project_id,
-            selected_paper_ids=selected_paper_ids,
-            selected_paper_groups=selected_paper_groups,
-            request=LibraryContentRequest(
-                paper_id=str(payload.get("paper_id") or ""),
-                offset=int(payload.get("offset") or 0),
-                limit=payload.get("limit"),
-                max_chars=payload.get("max_chars"),
-            ),
-        )
-    except (LibraryFulltextError, TypeError, ValueError) as error:
-        message = (
-            str(error)
-            if isinstance(error, LibraryFulltextError)
-            else "Invalid full-text request."
-        )
-        return tool_result(message, success=False)
-    return tool_result(json.dumps(evidence, ensure_ascii=False), success=True)
+    return tool_result(json.dumps(result, ensure_ascii=False), success=True)
 
 
 def _arguments(value: object) -> dict[str, Any]:
@@ -960,15 +860,27 @@ def _started_action_data(
             "paperCount": len(paper_ids),
             "detailLevel": str(payload.get("detail_level") or "auto"),
         }
-    if tool == "search_library_full_text":
+    if tool == "get_paper_full_text_outline":
+        return {"paperId": str(payload.get("paper_id") or "").strip()[:120]}
+    if tool == "grep_paper_full_text":
         requested = payload.get("paper_ids")
         paper_ids = requested if isinstance(requested, list) else selected_paper_ids
         return {
-            "query": str(payload.get("query") or "").strip()[:200],
+            "pattern": str(payload.get("pattern") or "").strip()[:200],
             "paperCount": len(paper_ids),
         }
-    if tool == "get_selected_paper_full_text":
-        return {"paperId": str(payload.get("paper_id") or "").strip()[:120]}
+    if tool == "read_paper_full_text":
+        data: dict[str, object] = {"paperId": str(payload.get("paper_id") or "").strip()[:120]}
+        if isinstance(payload.get("start_line"), int):
+            data["startLine"] = payload["start_line"]
+        if isinstance(payload.get("end_line"), int):
+            data["endLine"] = payload["end_line"]
+        return data
+    if tool == "view_paper_page":
+        data = {"paperId": str(payload.get("paper_id") or "").strip()[:120]}
+        if isinstance(payload.get("page"), int):
+            data["page"] = payload["page"]
+        return data
     return {}
 
 
@@ -1010,23 +922,37 @@ def _completed_action_data(
         if isinstance(payload.get("detailed_count"), int):
             data["detailedCount"] = payload["detailed_count"]
         return data
-    if tool == "search_library_full_text":
+    if tool == "get_paper_full_text_outline":
         data = {}
-        if isinstance(payload.get("chunk_count"), int):
-            data["chunkCount"] = payload["chunk_count"]
+        sections = payload.get("sections")
+        if isinstance(sections, list):
+            data["sectionCount"] = len(sections)
+        if isinstance(payload.get("page_count"), int):
+            data["pageCount"] = payload["page_count"]
+        return data
+    if tool == "grep_paper_full_text":
+        data = {}
+        if isinstance(payload.get("match_count"), int):
+            data["matchCount"] = payload["match_count"]
         searched = payload.get("searched_paper_ids")
         if isinstance(searched, list):
             data["paperCount"] = len(searched)
         return data
-    if tool == "get_selected_paper_full_text":
+    if tool == "read_paper_full_text":
         data = {}
         if isinstance(payload.get("paper_id"), str):
             data["paperId"] = payload["paper_id"]
-        if isinstance(payload.get("chars_returned"), int):
-            data["charsReturned"] = payload["chars_returned"]
+        if isinstance(payload.get("start_line"), int):
+            data["startLine"] = payload["start_line"]
+        if isinstance(payload.get("end_line"), int):
+            data["endLine"] = payload["end_line"]
+        if isinstance(payload.get("text"), str):
+            data["charsReturned"] = len(payload["text"])
         if isinstance(payload.get("has_more"), bool):
             data["hasMore"] = payload["has_more"]
         return data
+    if tool == "view_paper_page":
+        return {}
     return {}
 
 
@@ -1045,10 +971,14 @@ def _public_action(tool: str) -> str:
         return "inspect.selected_papers"
     if tool == "get_selected_paper_evidence":
         return "get.selected_paper_evidence"
-    if tool == "search_library_full_text":
-        return "search.library_full_text"
-    if tool == "get_selected_paper_full_text":
-        return "get.selected_paper_full_text"
+    if tool == "get_paper_full_text_outline":
+        return "get_paper_full_text_outline"
+    if tool == "grep_paper_full_text":
+        return "grep_paper_full_text"
+    if tool == "read_paper_full_text":
+        return "read_paper_full_text"
+    if tool == "view_paper_page":
+        return "view_paper_page"
     return "tool"
 
 

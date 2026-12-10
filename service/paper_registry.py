@@ -73,11 +73,12 @@ def _catalog_metadata_by_id(paper_ids: list[str]) -> dict[str, dict[str, object]
     """Load public-corpus metadata once and index it by paper ID."""
     if not paper_ids:
         return {}
-    return {
-        str(record.get("paper_uid")): paper_to_api_response(record)
-        for record in get_papers_by_ids(_unique_ids(paper_ids))
-        if record.get("paper_uid") is not None
-    }
+    result = {}
+    for record in get_papers_by_ids(_unique_ids(paper_ids)):
+        if record.get("paper_uid") is None:
+            continue
+        result[str(record["paper_uid"])] = paper_to_api_response(record)
+    return result
 
 
 def _library_rows_by_id(
@@ -275,7 +276,7 @@ def resolve_papers(
         else {}
     )
 
-    return [
+    records = [
         (
             resolved_library_by_id[paper_id].metadata
             if paper_id in resolved_library_by_id
@@ -288,6 +289,7 @@ def resolve_papers(
             or paper_id in openalex_by_id
         )
     ]
+    return records
 
 
 def resolve_selected_papers(
@@ -298,12 +300,10 @@ def resolve_selected_papers(
     When ``project_id`` is supplied, a user-library row is usable only when its
     asset belongs to that project. An unauthorized corpus-origin row falls back
     to public catalog metadata, without exposing its private library state.
-    A selected corpus paper does not need to have been saved first.  Only
-    library-backed papers can contribute a full-text file; public corpus and
-    OpenAlex papers return ``library_paper=None`` and are therefore
-    metadata-only evidence.  A guest caller has no library access, so it can
-    resolve only public corpus / OpenAlex papers and can never reach uploaded
-    full text.
+    A selected corpus paper does not need to have been saved first. Only
+    library-backed papers can contribute an uploaded full-text file; public
+    corpus papers may also supply the Zilliz ``full_paper`` field. A guest
+    caller has no library access and can never reach uploaded full text.
     Unlike :func:`resolve_papers`, this is strict: every requested ID must be
     resolved so the QA evidence order always matches the user's selection.
     """

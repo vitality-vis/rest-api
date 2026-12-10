@@ -13,13 +13,6 @@ from flask_cors import cross_origin
 from werkzeug.datastructures import FileStorage
 
 import config
-from repositories.azure_openai.files import (
-    AzureFilesConfigurationError,
-    AzureFilesError,
-    AzureFilesTransientError,
-    delete_file as delete_azure_file,
-    upload_pdf_file,
-)
 from repositories.supabase.auth import (
     SupabaseAuthenticationError,
     SupabaseConfigurationError,
@@ -46,7 +39,13 @@ from repositories.supabase.user_papers_repository import (
     save_user_papers,
     upsert_user_paper_file,
 )
-from service.fulltext import LibraryIndexError, detach_user_paper_file, index_user_paper
+from repositories.supabase.user_paper_full_texts_repository import (
+    UserPaperFullTextsPersistenceError, get_user_paper_full_text,
+)
+from service.fulltext import (
+    LibraryIndexError, LibraryIndexPersistenceError,
+    detach_user_paper_file, store_uploaded_paper,
+)
 from service.paper_registry import LibraryPaperResolutionError, resolve_library_rows
 
 
@@ -762,17 +761,10 @@ def delete_imported_library_paper(paper_id: str):
         current_app.logger.error("Could not check paper memberships before delete: %s", error)
         return Response("Library is unavailable", status=503, mimetype="text/plain")
 
-    azure_file_id = paper.get("azure_file_id")
     try:
-        if isinstance(azure_file_id, str) and azure_file_id:
-            detach_user_paper_file(user_id=user_id, paper=paper)
-            delete_azure_file(file_id=azure_file_id)
+        detach_user_paper_file(user_id=user_id, paper=paper)
         delete_user_paper(user_id=user_id, paper_id=paper_id)
-    except AzureFilesConfigurationError:
-        return Response("Library file delete is unavailable", status=503, mimetype="text/plain")
-    except AzureFilesTransientError:
-        return Response("File storage is temporarily unavailable", status=503, mimetype="text/plain")
-    except (AzureFilesError, UserPapersPersistenceError) as error:
+    except (LibraryIndexError, UserPapersPersistenceError) as error:
         current_app.logger.error("Could not permanently delete imported paper %s: %s", paper_id, error)
         return Response("Could not delete imported paper", status=502, mimetype="text/plain")
     return Response(status=204)
@@ -823,97 +815,30 @@ def put_library_paper_file(paper_id: str):
             return jsonify({"error": str(error)}), 400
 
     maximum_bytes = _pdf_max_bytes()
-    old_file_id = existing.get("azure_file_id") if existing else None
-    if old_file_id is not None and not isinstance(old_file_id, str):
-        old_file_id = None
-
     spooled = None
-    uploaded_azure_id: str | None = None
     try:
         spooled, size, filename = _read_and_validate_pdf(upload, maximum_bytes)
-        azure_file = upload_pdf_file(filename=filename, file_obj=spooled)
-        uploaded_azure_id = azure_file.id
-        persisted_bytes = azure_file.bytes or size
-        paper = upsert_user_paper_file(
-            user_id=user_id,
-            paper_id=paper_id,
-            metadata_snapshot=metadata_snapshot,
-            azure_file_id=azure_file.id,
-            uploaded_filename=azure_file.filename or filename,
-            uploaded_bytes=persisted_bytes,
-            create_if_missing=True,
-            preserve_metadata_snapshot=is_imported_paper,
-        )
+        pdf_bytes = spooled.read()
+        paper = store_uploaded_paper(user_id=user_id, paper_id=paper_id,
+            pdf_bytes=pdf_bytes, filename=filename, metadata_snapshot=metadata_snapshot,
+            create_if_missing=True, preserve_metadata_snapshot=is_imported_paper)
     except UnsupportedMediaType as error:
         return Response(str(error), status=415, mimetype="text/plain")
     except PayloadTooLarge as error:
         return Response(str(error), status=413, mimetype="text/plain")
-    except AzureFilesConfigurationError:
-        current_app.logger.error("Azure OpenAI files are not configured for the library")
-        return Response("Library file upload is unavailable", status=503, mimetype="text/plain")
-    except AzureFilesTransientError as error:
-        current_app.logger.warning(
-            "Transient Azure Files failure user_id=%s paper_id=%s error=%s",
-            user_id,
-            paper_id,
-            error,
-        )
-        return Response("File storage is temporarily unavailable", status=503, mimetype="text/plain")
-    except AzureFilesError as error:
-        current_app.logger.error(
-            "Azure Files upload failed user_id=%s paper_id=%s error=%s",
-            user_id,
-            paper_id,
-            error,
-        )
-        return Response("File upload failed", status=502, mimetype="text/plain")
+    except LibraryIndexPersistenceError as error:
+        current_app.logger.error("Could not save uploaded PDF paper_id=%s: %s", paper_id, error)
+        return Response("Library is unavailable", status=503, mimetype="text/plain")
+    except LibraryIndexError as error:
+        current_app.logger.warning("Could not process uploaded PDF: %s", error)
+        return Response(str(error), status=422, mimetype="text/plain")
     except UserPapersPersistenceError as error:
-        current_app.logger.error(
-            "Could not persist library file metadata user_id=%s paper_id=%s azure_file_id=%s error=%s",
-            user_id,
-            paper_id,
-            uploaded_azure_id,
-            error,
-        )
-        if uploaded_azure_id:
-            try:
-                delete_azure_file(file_id=uploaded_azure_id)
-            except AzureFilesError as cleanup_error:
-                current_app.logger.error(
-                    "Orphan Azure file after DB failure file_id=%s user_id=%s paper_id=%s error=%s",
-                    uploaded_azure_id,
-                    user_id,
-                    paper_id,
-                    cleanup_error,
-                )
+        current_app.logger.error("Could not persist library file metadata paper_id=%s: %s", paper_id, error)
         return Response("Library is unavailable", status=503, mimetype="text/plain")
     finally:
         if spooled is not None:
             spooled.close()
 
-    if old_file_id and old_file_id != paper.get("azure_file_id"):
-        try:
-            delete_azure_file(file_id=old_file_id)
-        except AzureFilesError as cleanup_error:
-            current_app.logger.warning(
-                "Could not delete replaced Azure file file_id=%s user_id=%s paper_id=%s error=%s",
-                old_file_id,
-                user_id,
-                paper_id,
-                cleanup_error,
-            )
-
-    try:
-        paper = index_user_paper(user_id=user_id, paper_id=paper_id)
-    except LibraryIndexError as error:
-        current_app.logger.warning(
-            "Full-text indexing failed user_id=%s paper_id=%s error=%s",
-            user_id,
-            paper_id,
-            error,
-            exc_info=True,
-        )
-        paper = get_user_paper(user_id=user_id, paper_id=paper_id) or paper
     return jsonify(_file_response(paper))
 
 
@@ -934,8 +859,16 @@ def delete_library_paper_file(paper_id: str):
         current_app.logger.error("Could not load library paper before file delete: %s", error)
         return Response("Library is unavailable", status=503, mimetype="text/plain")
 
-    if paper is None or not paper.get("azure_file_id"):
+    if paper is None:
         return Response("Not found", status=404, mimetype="text/plain")
+    if paper.get("azure_file_id") is None and paper.get("vs_file_status") is None:
+        try:
+            full_text = get_user_paper_full_text(user_id=user_id, paper_id=paper_id)
+        except UserPaperFullTextsPersistenceError as error:
+            current_app.logger.error("Could not load paper full text before file delete: %s", error)
+            return Response("Library is unavailable", status=503, mimetype="text/plain")
+        if full_text is None:
+            return Response("Not found", status=404, mimetype="text/plain")
 
     try:
         if has_any_membership(user_id=user_id, user_paper_id=str(paper["id"])):
@@ -944,33 +877,10 @@ def delete_library_paper_file(paper_id: str):
         current_app.logger.error("Could not check memberships before file delete: %s", error)
         return Response("Library is unavailable", status=503, mimetype="text/plain")
 
-    azure_file_id = paper["azure_file_id"]
-    if not isinstance(azure_file_id, str):
-        return Response("Not found", status=404, mimetype="text/plain")
-
     try:
         detach_user_paper_file(user_id=user_id, paper=paper)
-        delete_azure_file(file_id=azure_file_id)
-    except AzureFilesConfigurationError:
-        current_app.logger.error("Azure OpenAI files are not configured for the library")
-        return Response("Library file delete is unavailable", status=503, mimetype="text/plain")
-    except AzureFilesTransientError as error:
-        current_app.logger.warning(
-            "Transient Azure Files delete failure user_id=%s paper_id=%s file_id=%s error=%s",
-            user_id,
-            paper_id,
-            azure_file_id,
-            error,
-        )
-        return Response("File storage is temporarily unavailable", status=503, mimetype="text/plain")
-    except AzureFilesError as error:
-        current_app.logger.error(
-            "Azure Files delete failed user_id=%s paper_id=%s file_id=%s error=%s",
-            user_id,
-            paper_id,
-            azure_file_id,
-            error,
-        )
+    except LibraryIndexError as error:
+        current_app.logger.error("Paper PDF delete failed paper_id=%s: %s", paper_id, error)
         return Response("File delete failed", status=502, mimetype="text/plain")
 
     try:
@@ -979,11 +889,8 @@ def delete_library_paper_file(paper_id: str):
         return Response("Not found", status=404, mimetype="text/plain")
     except UserPapersPersistenceError as error:
         current_app.logger.error(
-            "Cleared Azure file but could not update DB file_id=%s user_id=%s paper_id=%s error=%s",
-            azure_file_id,
-            user_id,
-            paper_id,
-            error,
+            "Removed paper full text but could not update file state paper_id=%s: %s",
+            paper_id, error,
         )
         return Response("Library is unavailable", status=503, mimetype="text/plain")
 

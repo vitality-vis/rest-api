@@ -23,7 +23,18 @@ SCALAR_FIELDS = [
     "year",
     "citation_count",
     "full_paper",
+    "fullpaper_status",
 ]
+
+
+def corpus_full_text_available(doc: dict) -> bool:
+    """Whether online/corpus full text is marked available for this paper."""
+    status = doc.get("fullpaper_status")
+    if isinstance(status, str) and status.strip().lower() == "found":
+        return True
+    if doc.get("fullTextAvailable") is True or doc.get("full_text_available") is True:
+        return True
+    return False
 
 
 def entity_to_metadata(entity: Any) -> Optional[Dict[str, Any]]:
@@ -179,9 +190,13 @@ def paper_to_api_response(doc: dict) -> dict:
         dblp_key=doc.get("dblp_key"),
         dblp_source=doc.get("dblp_source"),
         full_paper=doc.get("full_paper"),
+        full_text_available=corpus_full_text_available(doc),
         umap=parse_coordinates(doc.get("umap")),
         score=score,
     )
     if hasattr(paper, "model_dump"):
-        return paper.model_dump(by_alias=True)
-    return paper.dict(by_alias=True)
+        result = paper.model_dump(by_alias=True)
+    else:
+        result = paper.dict(by_alias=True)
+    result["fullpaper_status"] = doc.get("fullpaper_status")
+    return result

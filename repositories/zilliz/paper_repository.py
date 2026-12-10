@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+import json
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -19,6 +21,98 @@ from repositories.zilliz.query_expressions import (
 
 
 logging = get_logger()
+
+_FULL_TEXT_BATCH_SIZE = 100
+_FULL_TEXT_CACHE: OrderedDict[str, str] = OrderedDict()
+_FULL_TEXT_CACHE_SIZE = 16
+
+
+def clear_corpus_full_text_cache() -> None:
+    """Clear reconstructed text cached for repeated tool calls."""
+    _FULL_TEXT_CACHE.clear()
+
+
+def _milvus_literal(value: str | int) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _chunk_ids(value: Any) -> list[str | int]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(value, dict):
+        return []
+    try:
+        ordered = sorted(value.items(), key=lambda pair: int(pair[0]))
+    except (TypeError, ValueError):
+        return []
+    return [identifier for _, identifier in ordered if isinstance(identifier, (str, int)) and identifier != ""]
+
+
+def get_corpus_full_text(paper_uid: str) -> str | None:
+    """Reconstruct one corpus paper's Markdown, if available."""
+    return get_corpus_full_texts_by_uids([paper_uid]).get(paper_uid)
+
+
+def get_corpus_full_texts_by_uids(paper_uids: list[str]) -> dict[str, str]:
+    """Fetch corpus Markdown for multiple paper UIDs using bounded Zilliz queries."""
+    requested = list(dict.fromkeys(uid for uid in paper_uids if uid))
+    result = {uid: _FULL_TEXT_CACHE[uid] for uid in requested if uid in _FULL_TEXT_CACHE}
+    for uid in result:
+        _FULL_TEXT_CACHE.move_to_end(uid)
+    missing = [uid for uid in requested if uid not in result]
+    if not missing:
+        return result
+    client = _client()
+    try:
+        found: dict[str, list[str | int]] = {}
+        for start in range(0, len(missing), _FULL_TEXT_BATCH_SIZE):
+            batch = missing[start:start + _FULL_TEXT_BATCH_SIZE]
+            rows = client.query(
+                collection_name=config.PAPER_COLLECTION,
+                filter="paper_uid in [" + ", ".join(_milvus_literal(uid) for uid in batch) + "]",
+                output_fields=["paper_uid", "fullpaper_status", "fullpaper_chunks", "fullpaper_chunk_count"],
+                limit=len(batch) + 100,
+            ) or []
+            for row in rows:
+                uid = row.get("paper_uid")
+                status = row.get("fullpaper_status")
+                if uid in batch and isinstance(status, str) and status.strip().lower() == "found":
+                    found[uid] = _chunk_ids(row.get("fullpaper_chunks"))
+
+        chunks: dict[str, list[dict[str, Any]]] = {uid: [] for uid in found}
+        identifiers = list(dict.fromkeys(identifier for ids in found.values() for identifier in ids))
+        if identifiers and not ensure_collection_loaded(config.ZILLIZ_FULL_TEXT_COLLECTION):
+            raise RepositoryUnavailableError("Zilliz full-text collection is unavailable.")
+        for start in range(0, len(identifiers), _FULL_TEXT_BATCH_SIZE):
+            batch = identifiers[start:start + _FULL_TEXT_BATCH_SIZE]
+            rows = client.query(
+                collection_name=config.ZILLIZ_FULL_TEXT_COLLECTION,
+                filter="id in [" + ", ".join(_milvus_literal(identifier) for identifier in batch) + "]",
+                output_fields=["id", "paper_uid", "chunk_index", "text"],
+                limit=len(batch) + 100,
+            ) or []
+            for row in rows:
+                uid = row.get("paper_uid")
+                if uid in chunks and row.get("id") in found[uid]:
+                    chunks[uid].append(row)
+        for uid, rows in chunks.items():
+            ordered = sorted(rows, key=lambda row: int(row["chunk_index"]))
+            full_text = "\n\n".join(row["text"] for row in ordered if isinstance(row.get("text"), str) and row["text"])
+            if full_text:
+                result[uid] = full_text
+                _FULL_TEXT_CACHE[uid] = full_text
+                _FULL_TEXT_CACHE.move_to_end(uid)
+                if len(_FULL_TEXT_CACHE) > _FULL_TEXT_CACHE_SIZE:
+                    _FULL_TEXT_CACHE.popitem(last=False)
+    except RepositoryUnavailableError:
+        raise
+    except Exception as error:
+        logging.error("Zilliz corpus full-text lookup failed: %s", error, exc_info=True)
+        raise RepositoryUnavailableError("Zilliz corpus full-text lookup failed.") from error
+    return result
 
 # Zilliz caps the number of query vectors (nq) in a single search request at 10.
 MAX_QUERY_VECTORS_PER_SEARCH = 10

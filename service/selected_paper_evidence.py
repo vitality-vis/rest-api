@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from repositories.zilliz.mappers import corpus_full_text_available
+
 from service.paper_registry import (
     LibraryPaperResolutionError,
     ResolvedLibraryPaper,
@@ -428,10 +430,13 @@ def _title_record(
     }
     if include_availability:
         library = paper.library_paper or {}
-        record["full_text_available"] = bool(
-            library.get("vs_file_status") == "completed"
-            and library.get("azure_file_id")
-        )
+        source = None
+        if library.get("vs_file_status") == "completed":
+            source = "uploaded"
+        elif corpus_full_text_available(metadata):
+            source = "corpus"
+        record["full_text_available"] = source is not None
+        record["full_text_source"] = source
     return record
 
 
@@ -439,7 +444,7 @@ def _evidence_record(
     paper: ResolvedLibraryPaper, *, include_abstract: bool, abstract_chars: int
 ) -> dict[str, object]:
     metadata = paper.metadata
-    record = _title_record(paper)
+    record = _title_record(paper, include_availability=True)
     record.update(
         {
             "authors": list(metadata.get("Authors") or [])[:12],

@@ -65,6 +65,7 @@ class PaperBase(BaseModel):
     dblp_key: Optional[str] = None
     dblp_source: Optional[str] = None
     full_paper: Optional[bool] = None
+    full_text_available: Optional[bool] = Field(default=None, alias="fullTextAvailable")
     umap: Optional[UmapCoordinates] = None
 
 
