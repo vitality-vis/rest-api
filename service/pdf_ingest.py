@@ -1,10 +1,16 @@
 """Extract a small paper record from a PDF and find an existing identity."""
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
+import config
+from langchain_core.messages import HumanMessage, SystemMessage
+from model.paper import SearchRequest
 from service.fulltext import format_pdf_pages
+from service.llm import get_llm
+from service.search import SearchUnavailableError, search
 from repositories.zilliz.paper_repository import (
     find_corpus_papers_by_dois, find_corpus_papers_by_title, get_papers_by_ids,
 )
@@ -106,4 +112,69 @@ def find_matching_paper(metadata: dict[str, object], library_rows: list[dict[str
             records = get_papers_by_ids([uid])
             if records:
                 return uid, paper_to_api_response(records[0]), False
+    return None
+
+
+def find_bm25_match_or_enrich_metadata(
+    metadata: dict[str, object], full_text: str, filename: str,
+) -> tuple[str, dict[str, object], bool] | None:
+    """Try a corpus candidate match, otherwise improve the import metadata in place."""
+    page_one = re.split(r"(?m)^\[Page 2\]\s*$", full_text, maxsplit=1)[0]
+    page_one = re.sub(r"^\[Page 1\]\s*", "", page_one).strip()[:2000]
+    query = str(metadata.get("Title") or "").strip() or page_one[:500]
+    try:
+        candidates = search(SearchRequest(search_query=query, search_mode="bm25", limit=5)).papers[:5] if query else []
+    except SearchUnavailableError:
+        candidates = []
+
+    candidate_fields = [
+        {"id": str(paper.get("ID") or ""), "title": paper.get("Title"),
+         "authors": paper.get("Authors"), "year": paper.get("Year"), "doi": paper.get("doi")}
+        for paper in candidates if paper.get("ID")
+    ]
+    try:
+        model_name = config.resolve_chat_model()
+        deployment = config.resolve_chat_deployment(model_name)
+        reasoning_effort = "low" if re.search(r"(?:gpt-5|\bo[134](?:-|\b))", deployment, re.IGNORECASE) else None
+        model = get_llm(model=model_name, timeout=8, reasoning_effort=reasoning_effort)
+        response = model.bind(response_format={"type": "json_object"}).invoke([
+            SystemMessage(content=(
+                "Identify this PDF using only the candidate papers. Return a JSON object with "
+                "matched_paper_id (string or null) and metadata: title (string), authors "
+                "(list of strings), year (integer or null), abstract (string), doi (string or null). "
+                "Set matched_paper_id only when a provided candidate is clearly the exact same paper. "
+                "When it is null, extract clean metadata from page 1. Do not invent missing fields."
+            )),
+            HumanMessage(content=json.dumps({"filename": filename, "page_1_text": page_one,
+                                             "candidates": candidate_fields}, ensure_ascii=False)),
+        ])
+        result = json.loads(response.content)
+        if not isinstance(result, dict) or not isinstance(result.get("metadata"), dict):
+            return None
+        extracted = result["metadata"]
+        if not (isinstance(result.get("matched_paper_id"), (str, type(None)))
+                and isinstance(extracted.get("title"), str)
+                and isinstance(extracted.get("authors"), list)
+                and all(isinstance(author, str) for author in extracted["authors"])
+                and (extracted.get("year") is None or type(extracted["year"]) is int)
+                and isinstance(extracted.get("abstract"), str)
+                and isinstance(extracted.get("doi"), (str, type(None)))):
+            return None
+        candidate_ids = {paper["id"] for paper in candidate_fields}
+        matched_id = result["matched_paper_id"]
+        if matched_id in candidate_ids:
+            from repositories.zilliz.mappers import paper_to_api_response
+            records = get_papers_by_ids([matched_id])
+            if records:
+                return matched_id, paper_to_api_response(records[0]), False
+        metadata.update({
+            "Title": extracted["title"].strip() or metadata.get("Title"),
+            "Authors": [author.strip() for author in extracted["authors"] if author.strip()] or metadata.get("Authors"),
+            "Year": extracted["year"] or metadata.get("Year"),
+            "Abstract": extracted["abstract"].strip() or metadata.get("Abstract"),
+            "doi": normalized_doi(extracted["doi"]) or metadata.get("doi"),
+        })
+    except Exception:
+        # Search and model availability must never prevent a valid PDF import.
+        return None
     return None

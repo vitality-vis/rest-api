@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import math
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import BinaryIO
 from uuid import UUID, uuid4
 
-from flask import Blueprint, Response, current_app, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 from flask_cors import cross_origin
 from werkzeug.datastructures import FileStorage
 
@@ -47,7 +48,7 @@ from service.fulltext import (
     detach_user_paper_file, store_uploaded_paper,
 )
 from service.paper_registry import LibraryPaperResolutionError, resolve_library_rows
-from service.pdf_ingest import extract_pdf_content, find_matching_paper
+from service.pdf_ingest import extract_pdf_content, find_bm25_match_or_enrich_metadata, find_matching_paper
 from repositories.zilliz.paper_repository import RepositoryUnavailableError
 
 
@@ -652,43 +653,12 @@ def post_library_paper_ingest_pdf(project_id: str):
     upload = request.files.get("file")
     if upload is None or not upload.filename:
         return jsonify({"error": "file is required"}), 400
-    spooled = None
     try:
         spooled, _, filename = _read_and_validate_pdf(upload, _pdf_max_bytes())
-        pdf_bytes = spooled.read()
-        metadata, full_text, page_count = extract_pdf_content(pdf_bytes, filename)
-        library_rows = list_user_papers(user_id=user_id)
-        match = find_matching_paper(metadata, library_rows)
-        if match:
-            paper_id, paper_metadata, imported = match
-            existing = next((row for row in library_rows if str(row.get("paper_id")) == paper_id), None)
-            if existing is None:
-                snapshot = _validate_metadata_snapshot(paper_metadata, paper_id)
-                asset, _ = save_user_paper(user_id=user_id, paper_id=paper_id,
-                                           metadata_snapshot=snapshot)
-            else:
-                asset = existing
-            status = "matched"
-        else:
-            paper_id = f"user:{uuid4()}"
-            paper_metadata = {"ID": paper_id, **metadata}
-            persisted = import_user_papers(user_id=user_id, papers=[{
-                "index": 0, "paper_id": paper_id, "metadata_snapshot": paper_metadata,
-                "metadata_raw": None,
-            }])
-            if not persisted:
-                raise UserPapersPersistenceError("PDF import returned no paper")
-            asset = persisted[0]
-            imported = True
-            status = "imported"
-        _add_memberships(user_id=user_id, project_id=str(project["id"]), papers=[asset])
-        stored = store_uploaded_paper(
-            user_id=user_id, paper_id=paper_id, pdf_bytes=pdf_bytes, filename=filename,
-            metadata_snapshot=None, create_if_missing=False,
-            preserve_metadata_snapshot=imported, full_text=full_text,
-            page_count=page_count, background_storage=True,
-        )
-        return jsonify({"status": status, "paper": paper_metadata, "file": _file_response(stored)})
+        try:
+            pdf_bytes = spooled.read()
+        finally:
+            spooled.close()
     except UnsupportedMediaType as error:
         return Response(str(error), status=415, mimetype="text/plain")
     except PayloadTooLarge as error:
@@ -700,9 +670,86 @@ def post_library_paper_ingest_pdf(project_id: str):
         return Response("Library is unavailable", status=503, mimetype="text/plain")
     except (ValueError, LibraryIndexError) as error:
         return Response(str(error), status=422, mimetype="text/plain")
-    finally:
-        if spooled is not None:
-            spooled.close()
+
+    events = _ingest_pdf_events(user_id, str(project["id"]), pdf_bytes, filename)
+    if request.args.get("stream") == "1" or "application/x-ndjson" in request.headers.get("Accept", ""):
+        def stream():
+            try:
+                for event in events:
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+            except (UserPapersPersistenceError, ProjectPapersPersistenceError,
+                    LibraryIndexPersistenceError, LibraryPaperResolutionError,
+                    RepositoryUnavailableError) as error:
+                current_app.logger.error("Could not ingest library PDF: %s", error)
+                yield json.dumps({"type": "error", "error": "Library is unavailable"}) + "\n"
+            except (ValueError, LibraryIndexError) as error:
+                yield json.dumps({"type": "error", "error": str(error)}) + "\n"
+            except Exception:
+                current_app.logger.exception("Could not ingest library PDF")
+                yield json.dumps({"type": "error", "error": "Could not ingest PDF"}) + "\n"
+
+        response = Response(stream_with_context(stream()), mimetype="application/x-ndjson")
+        response.headers["Cache-Control"] = "no-cache"
+        response.headers["X-Accel-Buffering"] = "no"
+        return response
+
+    try:
+        done = next(event for event in events if event["type"] == "done")
+        return jsonify({key: done[key] for key in ("status", "paper", "file")})
+    except (UserPapersPersistenceError, ProjectPapersPersistenceError,
+            LibraryIndexPersistenceError, LibraryPaperResolutionError,
+            RepositoryUnavailableError) as error:
+        current_app.logger.error("Could not ingest library PDF: %s", error)
+        return Response("Library is unavailable", status=503, mimetype="text/plain")
+    except (ValueError, LibraryIndexError) as error:
+        return Response(str(error), status=422, mimetype="text/plain")
+
+
+def _ingest_pdf_events(user_id: str, project_id: str, pdf_bytes: bytes, filename: str):
+    yield {"type": "stage", "stage": "extracting", "label": "Extracting PDF text…"}
+    metadata, full_text, page_count = extract_pdf_content(pdf_bytes, filename)
+    yield {"type": "stage", "stage": "matching", "label": "Matching paper in library & corpus…"}
+    library_rows = list_user_papers(user_id=user_id)
+    match = find_matching_paper(metadata, library_rows)
+    if match is None:
+        match = find_bm25_match_or_enrich_metadata(metadata, full_text, filename)
+    yield {"type": "stage", "stage": "saving", "label": "Saving full text to library…"}
+    if match:
+        paper_id, paper_metadata, imported = match
+        existing = next((row for row in library_rows if str(row.get("paper_id")) == paper_id), None)
+        if existing is None:
+            snapshot = _validate_metadata_snapshot(paper_metadata, paper_id)
+            asset, _ = save_user_paper(user_id=user_id, paper_id=paper_id,
+                                       metadata_snapshot=snapshot)
+        else:
+            asset = existing
+        status = "matched"
+    else:
+        paper_id = f"user:{uuid4()}"
+        paper_metadata = {"ID": paper_id, **metadata}
+        persisted = import_user_papers(user_id=user_id, papers=[{
+            "index": 0, "paper_id": paper_id, "metadata_snapshot": paper_metadata,
+            "metadata_raw": None,
+        }])
+        if not persisted:
+            raise UserPapersPersistenceError("PDF import returned no paper")
+        asset = persisted[0]
+        imported = True
+        status = "imported"
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        membership_future = executor.submit(
+            _add_memberships, user_id=user_id, project_id=project_id, papers=[asset]
+        )
+        stored_future = executor.submit(
+            store_uploaded_paper,
+            user_id=user_id, paper_id=paper_id, pdf_bytes=pdf_bytes, filename=filename,
+            metadata_snapshot=None, create_if_missing=False,
+            preserve_metadata_snapshot=imported, full_text=full_text,
+            page_count=page_count, background_storage=True,
+        )
+        membership_future.result()
+        stored = stored_future.result()
+    yield {"type": "done", "status": status, "paper": paper_metadata, "file": _file_response(stored)}
 
 
 @library_bp.route("/projects/<project_id>/library/papers/<path:paper_id>/saved", methods=["PUT"])

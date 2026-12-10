@@ -1,6 +1,8 @@
 """PDF ingestion keeps project membership and paper identity together."""
 from io import BytesIO
-from unittest.mock import patch
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 from flask import Flask
@@ -20,8 +22,9 @@ def client():
     return app.test_client()
 
 
-def send(client, data=b"%PDF-1.4\ncontent", filename="study.pdf"):
-    return client.post("/projects/project-1/library/papers/ingest-pdf",
+def send(client, data=b"%PDF-1.4\ncontent", filename="study.pdf", stream=False):
+    path = "/projects/project-1/library/papers/ingest-pdf"
+    return client.post(path + ("?stream=1" if stream else ""),
                        headers={"Authorization": "Bearer token"},
                        data={"file": (BytesIO(data), filename)},
                        content_type="multipart/form-data")
@@ -40,6 +43,8 @@ def test_matched_paper_is_saved_and_uploaded(client):
     with common_patches()[0], common_patches()[1], common_patches()[2], \
          patch("app.api.user.library.list_user_papers", return_value=[asset]), \
          patch("app.api.user.library.find_matching_paper", wraps=find_matching_paper) as find, \
+         patch("service.pdf_ingest.search") as search, \
+         patch("service.pdf_ingest.get_llm") as llm, \
          patch("app.api.user.library.get_user_paper") as get, \
          patch("app.api.user.library.add_project_paper") as add, \
          patch("app.api.user.library.store_uploaded_paper", return_value={**asset, "azure_file_id": "fulltext:corpus-1"}) as upload:
@@ -48,6 +53,8 @@ def test_matched_paper_is_saved_and_uploaded(client):
     assert response.json["status"] == "matched"
     assert response.json["paper"] == paper
     find.assert_called_once_with(METADATA, [asset])
+    search.assert_not_called()
+    llm.assert_not_called()
     get.assert_not_called()
     add.assert_called_once_with(user_id="user-1", project_id="project-1", user_paper_id="asset-1")
     assert upload.call_args.kwargs["paper_id"] == "corpus-1"
@@ -56,11 +63,34 @@ def test_matched_paper_is_saved_and_uploaded(client):
     assert upload.call_args.kwargs["background_storage"] is True
 
 
+def test_stream_reports_real_stages_then_done(client):
+    paper = {"ID": "corpus-1", **METADATA}
+    asset = {"id": "asset-1", "paper_id": "corpus-1", "origin": "corpus", "metadata_snapshot": paper}
+    with common_patches()[0], common_patches()[1], common_patches()[2], \
+         patch("app.api.user.library.list_user_papers", return_value=[asset]), \
+         patch("app.api.user.library.find_matching_paper", return_value=("corpus-1", paper, False)), \
+         patch("app.api.user.library.add_project_paper"), \
+         patch("app.api.user.library.store_uploaded_paper", return_value={**asset, "azure_file_id": "fulltext:corpus-1"}):
+        response = send(client, stream=True)
+        events = [json.loads(line) for line in response.get_data(as_text=True).splitlines()]
+    assert response.status_code == 200
+    assert response.mimetype == "application/x-ndjson"
+    assert response.headers["Cache-Control"] == "no-cache"
+    assert response.headers["X-Accel-Buffering"] == "no"
+    assert [(event["type"], event.get("stage")) for event in events] == [
+        ("stage", "extracting"), ("stage", "matching"), ("stage", "saving"), ("done", None),
+    ]
+    assert events[-1]["status"] == "matched"
+    assert events[-1]["paper"] == paper
+    assert events[-1]["file"]["azure_file_id"] == "fulltext:corpus-1"
+
+
 def test_unmatched_pdf_is_imported_saved_and_uploaded(client):
     asset = {"id": "asset-2", "paper_id": "user:id", "origin": "user"}
     with common_patches()[0], common_patches()[1], common_patches()[2], \
          common_patches()[3], \
          patch("app.api.user.library.find_matching_paper", return_value=None), \
+         patch("app.api.user.library.find_bm25_match_or_enrich_metadata", return_value=None), \
          patch("app.api.user.library.import_user_papers", return_value=[asset]) as imported, \
          patch("app.api.user.library.add_project_paper") as add, \
          patch("app.api.user.library.store_uploaded_paper", return_value={**asset, "azure_file_id": "fulltext:user:id"}) as upload:
@@ -131,3 +161,86 @@ def test_doi_match_precedes_library_title_match():
         match = find_matching_paper(METADATA, rows)
     assert match is not None
     assert match[0] == "corpus-doi"
+
+
+def _llm_response(payload):
+    model = Mock()
+    model.bind.return_value.invoke.return_value = SimpleNamespace(content=json.dumps(payload))
+    return model
+
+
+def _miss_patches(metadata, model):
+    return (
+        patch("app.api.user.library.verify_access_token", return_value="user-1"),
+        patch("app.api.user.library.get_project", return_value=PROJECT),
+        patch("app.api.user.library.extract_pdf_content", return_value=(metadata, "[Page 1]\nPDF first page", 1)),
+        patch("app.api.user.library.list_user_papers", return_value=[]),
+        patch("service.pdf_ingest.find_corpus_papers_by_dois", return_value={}),
+        patch("service.pdf_ingest.find_corpus_papers_by_title", return_value=[]),
+        patch("service.pdf_ingest.config.resolve_chat_model", return_value="gpt-5-mini"),
+        patch("service.pdf_ingest.config.resolve_chat_deployment", return_value="gpt-5-mini"),
+        patch("service.pdf_ingest.get_llm", return_value=model),
+        patch("app.api.user.library.add_project_paper"),
+        patch("app.api.user.library.store_uploaded_paper", return_value={"id": "asset", "paper_id": "paper"}),
+    )
+
+
+def test_exact_miss_bm25_llm_selects_corpus_candidate(client):
+    metadata = {**METADATA, "doi": None}
+    candidate = {"ID": "corpus-2", "Title": "Actual Study", "Authors": ["Ada"], "Year": 2024, "doi": None}
+    model = _llm_response({"matched_paper_id": "corpus-2", "metadata": {
+        "title": "", "authors": [], "year": None, "abstract": "", "doi": None}})
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        for context in _miss_patches(metadata, model):
+            stack.enter_context(context)
+        search = stack.enter_context(patch("service.pdf_ingest.search", return_value=SimpleNamespace(papers=[candidate])))
+        hydrate = stack.enter_context(patch("service.pdf_ingest.get_papers_by_ids", return_value=[{"paper_uid": "corpus-2", "title": "Actual Study"}]))
+        stack.enter_context(patch("app.api.user.library.save_user_paper", return_value=({"id": "asset", "paper_id": "corpus-2"}, True)))
+        response = send(client)
+    assert response.status_code == 200
+    assert response.json["status"] == "matched"
+    assert response.json["paper"]["ID"] == "corpus-2"
+    assert search.call_args.args[0].search_mode == "bm25"
+    assert search.call_args.args[0].limit == 5
+    assert model.bind.call_args.kwargs["response_format"] == {"type": "json_object"}
+    hydrate.assert_called_once_with(["corpus-2"])
+
+
+def test_exact_miss_llm_clean_metadata_is_imported(client):
+    metadata = {**METADATA, "doi": None, "Authors": [], "Year": None}
+    clean = {"title": "Clean Study Title", "authors": ["Ada Lovelace", "Grace Hopper"],
+             "year": 2023, "abstract": "A clean abstract.", "doi": "10.9999/clean"}
+    model = _llm_response({"matched_paper_id": None, "metadata": clean})
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        for context in _miss_patches(metadata, model):
+            stack.enter_context(context)
+        stack.enter_context(patch("service.pdf_ingest.search", return_value=SimpleNamespace(papers=[])))
+        imported = stack.enter_context(patch("app.api.user.library.import_user_papers", return_value=[{"id": "asset", "paper_id": "user:1"}]))
+        response = send(client)
+    assert response.status_code == 200
+    assert response.json["status"] == "imported"
+    snapshot = imported.call_args.kwargs["papers"][0]["metadata_snapshot"]
+    assert (snapshot["Title"], snapshot["Authors"], snapshot["Year"], snapshot["Abstract"], snapshot["doi"]) == (
+        clean["title"], clean["authors"], clean["year"], clean["abstract"], clean["doi"])
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("timed out"), "invalid json"])
+def test_llm_failure_falls_back_to_heuristic_metadata(client, failure):
+    metadata = {**METADATA, "doi": None}
+    model = Mock()
+    if isinstance(failure, Exception):
+        model.bind.return_value.invoke.side_effect = failure
+    else:
+        model.bind.return_value.invoke.return_value = SimpleNamespace(content=failure)
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        for context in _miss_patches(metadata, model):
+            stack.enter_context(context)
+        stack.enter_context(patch("service.pdf_ingest.search", return_value=SimpleNamespace(papers=[])))
+        imported = stack.enter_context(patch("app.api.user.library.import_user_papers", return_value=[{"id": "asset", "paper_id": "user:1"}]))
+        response = send(client)
+    assert response.status_code == 200
+    assert response.json["status"] == "imported"
+    assert imported.call_args.kwargs["papers"][0]["metadata_snapshot"]["Title"] == "A Study"
