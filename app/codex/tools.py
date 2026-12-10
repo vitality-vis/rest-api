@@ -179,6 +179,28 @@ DYNAMIC_TOOLS = [
             "additionalProperties": False,
         },
     },
+    {
+        "type": "function",
+        "name": "list_project_library_papers",
+        "description": (
+            "List papers from the authenticated user's active project library "
+            "without requiring manual paper selection. Supports saved, imported, "
+            "full-text, or all scopes, plus optional tag filtering."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["saved", "imported", "full_text", "all"],
+                },
+                "tag": {"type": "string"},
+                "include_abstracts": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+            "additionalProperties": False,
+        },
+    },
     *[
         {
             "type": "function", "name": name,
@@ -277,6 +299,12 @@ def execute_tool(
                 project_id=project_id,
                 selected_paper_ids=selected_paper_ids,
                 selected_paper_groups=selected_paper_groups,
+            )
+        elif tool == "list_project_library_papers":
+            result = _list_project_library_papers(
+                payload,
+                user_id=user_id,
+                project_id=project_id,
             )
         elif tool in {"get_paper_full_text_outline", "grep_paper_full_text", "read_paper_full_text", "view_paper_page"}:
             result = _fulltext_tool(tool, payload, user_id=user_id, project_id=project_id,
@@ -817,6 +845,119 @@ def _fulltext_tool(tool: str, payload: dict[str, Any], *, user_id: str | None,
     return tool_result(json.dumps(result, ensure_ascii=False), success=True)
 
 
+def _list_project_library_papers(
+    payload: dict[str, Any],
+    *,
+    user_id: str | None,
+    project_id: str | None,
+) -> dict[str, object]:
+    from repositories.supabase.project_papers_repository import (
+        ProjectPapersPersistenceError,
+        list_project_papers,
+    )
+    from repositories.supabase.user_paper_full_texts_repository import (
+        UserPaperFullTextsPersistenceError,
+        get_user_paper_full_texts_for_papers,
+    )
+    from service.paper_registry import LibraryPaperResolutionError, resolve_library_rows
+
+    if not user_id:
+        return tool_result(
+            "Cannot list project library papers: user authentication is required.",
+            success=False,
+        )
+    if not project_id:
+        return tool_result(
+            "Cannot list project library papers: project_id is required.",
+            success=False,
+        )
+
+    scope = str(payload.get("scope") or "saved").strip().lower()
+    if scope not in {"saved", "imported", "full_text", "all"}:
+        scope = "saved"
+    include_abstracts = payload.get("include_abstracts")
+    include_abstracts = True if include_abstracts is None else bool(include_abstracts)
+    tag_filter = str(payload.get("tag") or "").strip()
+    tag_filter_key = tag_filter.casefold()
+    try:
+        limit = int(payload.get("limit") or 50)
+    except (TypeError, ValueError):
+        limit = 50
+    limit = min(max(limit, 1), 100)
+
+    try:
+        project_rows = list_project_papers(user_id=user_id, project_id=project_id)
+        resolved = resolve_library_rows(library_papers=project_rows)
+    except (ProjectPapersPersistenceError, LibraryPaperResolutionError) as error:
+        return tool_result(str(error), success=False)
+
+    full_text_paper_ids: set[str] = set()
+    try:
+        full_text_rows = get_user_paper_full_texts_for_papers(
+            user_id=user_id,
+            paper_ids=[paper.paper_id for paper in resolved],
+            include_full_text=False,
+        )
+    except UserPaperFullTextsPersistenceError as error:
+        return tool_result(str(error), success=False)
+    for row in full_text_rows:
+        paper_id = row.get("paper_id")
+        if isinstance(paper_id, str) and paper_id:
+            full_text_paper_ids.add(paper_id)
+
+    papers: list[dict[str, object]] = []
+    for paper in resolved:
+        library_paper = paper.library_paper or {}
+        tags_raw = library_paper.get("tags")
+        tags = [str(value) for value in tags_raw] if isinstance(tags_raw, list) else []
+        if tag_filter_key and not any(tag.casefold() == tag_filter_key for tag in tags):
+            continue
+        has_uploaded_pdf = bool(
+            library_paper.get("azure_file_id") or library_paper.get("uploaded_filename")
+        )
+        metadata = paper.metadata if isinstance(paper.metadata, dict) else {}
+        full_text_available = bool(
+            metadata.get("full_text_available")
+            or metadata.get("fullTextAvailable")
+            or paper.paper_id in full_text_paper_ids
+        )
+        if scope == "imported" and paper.origin != "user":
+            continue
+        if scope == "full_text" and not full_text_available:
+            continue
+        item: dict[str, object] = {
+            "paper_id": paper.paper_id,
+            "title": str(metadata.get("Title") or ""),
+            "authors": list(metadata.get("Authors") or []),
+            "year": metadata.get("Year"),
+            "source": str(metadata.get("Source") or ""),
+            "doi": metadata.get("doi"),
+            "tags": tags,
+            "origin": paper.origin,
+            "saved_in_project": True,
+            "full_text_available": full_text_available,
+            "has_uploaded_pdf": has_uploaded_pdf,
+        }
+        if include_abstracts:
+            item["abstract"] = str(metadata.get("Abstract") or "")[:800]
+        papers.append(item)
+
+    total_count = len(papers)
+    limited = papers[:limit]
+    return tool_result(
+        json.dumps(
+            {
+                "scope": scope,
+                "total_count": total_count,
+                "returned_count": len(limited),
+                "papers": limited,
+            },
+            ensure_ascii=False,
+        ),
+        success=True,
+    )
+
+
 def _arguments(value: object) -> dict[str, Any]:
     if isinstance(value, str):
         try:
@@ -860,6 +1001,16 @@ def _started_action_data(
             "paperCount": len(paper_ids),
             "detailLevel": str(payload.get("detail_level") or "auto"),
         }
+    if tool == "list_project_library_papers":
+        data: dict[str, object] = {
+            "scope": str(payload.get("scope") or "saved"),
+        }
+        tag = str(payload.get("tag") or "").strip()
+        if tag:
+            data["tag"] = tag[:64]
+        if isinstance(payload.get("limit"), int):
+            data["limit"] = payload["limit"]
+        return data
     if tool == "get_paper_full_text_outline":
         return {"paperId": str(payload.get("paper_id") or "").strip()[:120]}
     if tool == "grep_paper_full_text":
@@ -922,6 +1073,13 @@ def _completed_action_data(
         if isinstance(payload.get("detailed_count"), int):
             data["detailedCount"] = payload["detailed_count"]
         return data
+    if tool == "list_project_library_papers":
+        data: dict[str, object] = {}
+        if isinstance(payload.get("returned_count"), int):
+            data["paperCount"] = payload["returned_count"]
+        if isinstance(payload.get("total_count"), int):
+            data["totalCount"] = payload["total_count"]
+        return data
     if tool == "get_paper_full_text_outline":
         data = {}
         sections = payload.get("sections")
@@ -971,6 +1129,8 @@ def _public_action(tool: str) -> str:
         return "inspect.selected_papers"
     if tool == "get_selected_paper_evidence":
         return "get.selected_paper_evidence"
+    if tool == "list_project_library_papers":
+        return "list.project_library_papers"
     if tool == "get_paper_full_text_outline":
         return "get_paper_full_text_outline"
     if tool == "grep_paper_full_text":
