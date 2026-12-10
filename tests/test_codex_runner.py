@@ -22,6 +22,7 @@ from app.codex.runner import (
 )
 from app.codex.threads import _THREAD_SCHEMA_VERSION, get_thread_id, put_thread_id
 from app.codex.tools import DYNAMIC_TOOLS, execute_tool
+from app.codex.custom_provider import CustomApiConfig
 
 
 @pytest.fixture(autouse=True)
@@ -104,6 +105,46 @@ class FakeCodex:
 
     def clear_thread(self, thread_id):
         assert thread_id == "thr-1"
+
+
+def test_byok_uses_ephemeral_client_and_drops_shared_thread(monkeypatch):
+    created = []
+
+    class IsolatedFake(FakeCodex):
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.options = kwargs
+            self.closed = False
+            created.append(self)
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr("app.codex.runner.CodexClient", IsolatedFake)
+    monkeypatch.setattr("app.codex.runner.install_managed_skills", lambda _home: None)
+    put_thread_id("user-byok", "chat-byok", "old-thread")
+    request = SimpleNamespace(
+        text="Follow up", history=[{"role": "user", "content": "Earlier"}],
+        selected_paper_ids=[], user_id="user-byok", chat_id="chat-byok",
+        effort="low", control=None, has_codex_thread=False,
+        custom_api=CustomApiConfig("https://example.com/v1", "secret", "m"),
+    )
+    asyncio.run(collect(run(request)))
+    fake = created[0]
+    assert fake.closed
+    assert fake.options["skip_azure_config"] is True
+    assert fake.options["env_override"]["CUSTOM_OPENAI_API_KEY"] == "secret"
+    assert get_thread_id("user-byok", "chat-byok") is None
+    assert not Path(fake.options["codex_home"]).exists()
+    starts = [params for method, params in fake.requests if method == "thread/start"]
+    assert len(starts) == 1
+    assert starts[0]["ephemeral"] is True
+    assert starts[0]["model"] == "m"
+    assert starts[0]["modelProvider"] == "custom"
+    assert all(method != "thread/resume" for method, _ in fake.requests)
 
 
 def test_research_instructions_favor_natural_curated_answers():

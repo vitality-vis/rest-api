@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -12,8 +13,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.chat.event_bridge import bridge_agent_events
 from app.chat.events import RunCompleted, RunFailed, RunStarted
-from app.chat.models import ChatDomainError
-from app.chat.request_service import build_chat_turn_request, prepare_chat_turn
+from app.chat.models import ChatDomainError, ChatUnauthorizedError
+from app.chat.request_service import build_chat_turn_request, parse_access_token, prepare_chat_turn
+from app.codex.custom_provider import validate_custom_api_config, validate_custom_api_credentials
+from repositories.supabase.auth import (
+    SupabaseAuthenticationError, SupabaseConfigurationError, verify_access_token,
+)
 from app.chat.sse import SSEEncoder, encode_keepalive_comment
 
 if TYPE_CHECKING:
@@ -29,6 +34,118 @@ def _error_response(error: ChatDomainError) -> JSONResponse:
 
 def register_chat_routes(app: FastAPI, bundle: ApplicationBundle) -> None:
     """Register full-only routes before the catch-all Flask mount."""
+
+    @app.post("/chat/list-models")
+    async def list_models(request: Request):
+        try:
+            token = parse_access_token(request.headers.get("Authorization"))
+            if not token:
+                raise ChatUnauthorizedError("Unauthorized")
+            await asyncio.to_thread(verify_access_token, token)
+        except (ChatUnauthorizedError, SupabaseAuthenticationError, SupabaseConfigurationError):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        try:
+            raw = await request.json()
+            base_url, api_key = validate_custom_api_credentials(raw)
+        except (json.JSONDecodeError, ValueError):
+            return JSONResponse(status_code=400, content={"detail": "Invalid JSON body"})
+        except ChatDomainError as error:
+            return _error_response(error)
+
+        import requests
+
+        failure = {"ok": False, "models": []}
+        try:
+            response = await asyncio.to_thread(
+                requests.get,
+                f"{base_url}/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+                allow_redirects=False,
+                timeout=10,
+            )
+        except requests.RequestException:
+            return JSONResponse(content={**failure, "error": "Could not connect to the API provider."})
+
+        if response.status_code in (401, 403):
+            return JSONResponse(content={**failure, "error": "Invalid API key."})
+        if response.status_code == 404:
+            return JSONResponse(content={**failure, "error": "The Models endpoint was not found at this base URL."})
+        if not 200 <= response.status_code < 300:
+            return JSONResponse(content={**failure, "error": "The API provider could not list models."})
+        try:
+            payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("data", []), list):
+                raise ValueError("Invalid models payload")
+            models = sorted({
+                item["id"] for item in payload.get("data", [])
+                if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+            })
+        except ValueError:
+            return JSONResponse(content={**failure, "error": "The API provider returned an invalid model list."})
+        return JSONResponse(content={"ok": True, "models": models})
+
+    @app.post("/chat/test-connection")
+    async def test_connection(request: Request):
+        try:
+            token = parse_access_token(request.headers.get("Authorization"))
+            if not token:
+                raise ChatUnauthorizedError("Unauthorized")
+            await asyncio.to_thread(verify_access_token, token)
+        except (ChatUnauthorizedError, SupabaseAuthenticationError, SupabaseConfigurationError):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        try:
+            raw = await request.json()
+            custom_api = validate_custom_api_config(raw)
+            if custom_api is None:
+                return JSONResponse(status_code=400, content={"detail": "custom_api is required"})
+        except (json.JSONDecodeError, ValueError):
+            return JSONResponse(status_code=400, content={"detail": "Invalid JSON body"})
+        except ChatDomainError as error:
+            return _error_response(error)
+
+        import requests
+
+        started = time.monotonic()
+        try:
+            response = await asyncio.to_thread(
+                requests.post,
+                f"{custom_api.base_url}/responses",
+                headers={"Authorization": f"Bearer {custom_api.api_key}"},
+                json={"model": custom_api.model, "input": "ping", "max_output_tokens": 16},
+                timeout=15,
+                allow_redirects=False,
+            )
+        except requests.RequestException:
+            return JSONResponse(content={"ok": False, "error": "Could not connect to the API provider."})
+        if 200 <= response.status_code < 300:
+            return JSONResponse(content={
+                "ok": True,
+                "model": custom_api.model,
+                "latencyMs": round((time.monotonic() - started) * 1000),
+            })
+        if response.status_code in (401, 403):
+            message = "The API key was rejected by the provider."
+        elif response.status_code == 404:
+            message = "The Responses endpoint was not found at this base URL."
+        elif response.status_code == 400:
+            message = "The provider rejected the model or request."
+        elif 300 <= response.status_code < 400:
+            message = "The provider redirected the request. Check the base URL."
+        else:
+            message = "The API provider could not complete the request."
+        upstream_detail = ""
+        try:
+            error_payload = response.json()
+            if isinstance(error_payload, dict):
+                err = error_payload.get("error")
+                raw_detail = err.get("message") if isinstance(err, dict) else error_payload.get("detail")
+                if isinstance(raw_detail, str) and raw_detail.strip():
+                    upstream_detail = raw_detail.strip().replace(custom_api.api_key, "[redacted]")[:200]
+        except Exception:
+            pass
+        if upstream_detail:
+            message = f"{message} ({upstream_detail})"
+        return JSONResponse(content={"ok": False, "error": message})
 
     @app.post("/chat/v2")
     async def chat_v2(request: Request):

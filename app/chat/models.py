@@ -5,6 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.codex.custom_provider import CustomApiConfig
+
 ChatPipeline = Literal["v2"]
 ChatEffort = Literal["low", "medium", "high"]
 ChatMode = Literal["auto", "chat", "search", "synthesis"]
@@ -55,6 +60,7 @@ class ChatTurnRequest:
     message_created_at: str | None = None
     effort: ChatEffort = "medium"
     model: str | None = None
+    custom_api: CustomApiConfig | None = None
     message_context: dict[str, object] = field(default_factory=dict)
     guest_history: list[dict[str, str]] = field(default_factory=list)
     authorization_header: str | None = None

@@ -36,6 +36,7 @@ from repositories.supabase.chat_repository import (
     prepare_chat_turn as prepare_persisted_chat_turn,
 )
 from app.codex.threads import get_thread_id
+from app.codex.custom_provider import validate_custom_api_config
 
 # TODO: Replace these fixed client-history limits with recent turns plus a
 # compact summary and on-demand retrieval of relevant older history.
@@ -223,13 +224,14 @@ def build_chat_turn_request(
     effort = data.get("effort", "medium")
     effort = effort if effort in {"low", "medium", "high"} else "medium"
     raw_model = data.get("model")
+    custom_api = validate_custom_api_config(data.get("custom_api"))
     if raw_model is None or raw_model == "":
         model = None
     elif isinstance(raw_model, str) and raw_model.strip():
         model = raw_model.strip()
     else:
         raise ChatValidationError("model must be a non-empty string")
-    if model is not None:
+    if model is not None and custom_api is None:
         import config as app_config
 
         try:
@@ -255,6 +257,7 @@ def build_chat_turn_request(
         str(message_created_at) if message_created_at is not None else None
     )
     message_context = normalise_context(data.get("context"))
+    message_context.pop("custom_api", None)
     guest_history = normalise_history(data.get("history"))
 
     if not text:
@@ -324,6 +327,7 @@ def build_chat_turn_request(
         message_created_at=message_created_at,
         effort=effort,
         model=model,
+        custom_api=custom_api,
         message_context=message_context,
         guest_history=guest_history,
         authorization_header=authorization_header,
@@ -365,6 +369,7 @@ def prepare_chat_turn(request: ChatTurnRequest) -> PreparedChatTurn:
             project_id = str(project["id"])
             has_codex_thread = bool(
                 config.CHAT_RUNTIME == "codex"
+                and request.custom_api is None
                 and candidate_user_id
                 and get_thread_id(candidate_user_id, request.chat_id)
             )
@@ -388,7 +393,7 @@ def prepare_chat_turn(request: ChatTurnRequest) -> PreparedChatTurn:
                 )
             # An unverified JWT subject is used only as a performance hint; the
             # RPC's verified identity is authoritative.
-            if config.CHAT_RUNTIME == "codex" and candidate_user_id != user_id:
+            if config.CHAT_RUNTIME == "codex" and request.custom_api is None and candidate_user_id != user_id:
                 has_codex_thread = bool(get_thread_id(user_id, request.chat_id))
             history = normalise_history(raw_history)
         except ChatConflictError:

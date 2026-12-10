@@ -25,6 +25,7 @@ from app.chat.request_service import (
     prepare_chat_turn,
 )
 from app.chat.runner_adapter import build_agent_request
+from app.codex.custom_provider import CustomApiConfig
 from app.chat.service import FALLBACK_TEXT, iter_chat_turn_events
 
 
@@ -109,6 +110,45 @@ def test_chat_effort_defaults_to_medium():
     assert ChatTurnRequest(**data).effort == "medium"
     assert build_chat_turn_request(data).effort == "medium"
     assert build_chat_turn_request({**data, "effort": "invalid"}).effort == "medium"
+
+
+def test_byok_request_skips_builtin_model_validation(monkeypatch):
+    monkeypatch.setattr("app.codex.custom_provider.socket.getaddrinfo", lambda *_a, **_k: [
+        (2, 1, 0, "", ("8.8.8.8", 443))
+    ])
+    request = build_chat_turn_request({
+        "text": "Hi", "project_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "model": "custom-model", "custom_api": {
+            "base_url": "https://example.com/v1", "api_key": "secret", "model": "custom-model"
+        },
+        "context": {"selectedPapers": [], "custom_api": {"api_key": "secret"}},
+    })
+    assert request.custom_api.model == "custom-model"
+    assert request.message_context == {"selectedPapers": []}
+    prepared = PreparedChatTurn(request=request, user_id="user", history=[])
+    assert build_agent_request(prepared).custom_api == request.custom_api
+
+
+def test_byok_preparation_loads_history_with_existing_thread(monkeypatch):
+    request = ChatTurnRequest(
+        text="Hi", project_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        chat_id="chat-1", authorization_header="Bearer token",
+        custom_api=CustomApiConfig("https://example.com/v1", "secret", "m"),
+    )
+    seen = {}
+    monkeypatch.setattr("app.chat.request_service.get_thread_id", lambda *_a: "existing")
+
+    def fake_prepare(**kwargs):
+        seen.update(kwargs)
+        return ("33333333-3333-3333-3333-333333333333", request.project_id,
+                [{"role": "user", "content": "Earlier"}], False)
+
+    monkeypatch.setattr("app.chat.request_service.prepare_persisted_chat_turn", fake_prepare)
+    prepared = prepare_chat_turn(request)
+    assert seen["include_history"] is True
+    assert seen["context"] == {}
+    assert prepared.has_codex_thread is False
+    assert prepared.history == [{"role": "user", "content": "Earlier"}]
 
 
 def test_build_chat_turn_request_rejects_empty_text():

@@ -31,6 +31,7 @@ def build_agent_request(
         context=request.message_context,
         effort=request.effort,
         model=request.model,
+        custom_api=request.custom_api,
         trace_id=request.trace_id,
         user_message_id=request.user_message_id,
         assistant_message_id=request.assistant_message_id,

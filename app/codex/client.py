@@ -61,8 +61,17 @@ class CodexClient:
     that registered them, never to a single shared loop.
     """
 
-    def __init__(self, command: list[str] | None = None):
+    def __init__(
+        self,
+        command: list[str] | None = None,
+        codex_home: str | None = None,
+        env_override: dict[str, str] | None = None,
+        skip_azure_config: bool = False,
+    ):
         self.command = command or [config.CODEX_BIN, "app-server"]
+        self.codex_home = codex_home
+        self.env_override = env_override
+        self.skip_azure_config = skip_azure_config
         self.process: subprocess.Popen[str] | None = None
         self.workspace: tempfile.TemporaryDirectory[str] | None = None
         self._reader: threading.Thread | None = None
@@ -86,13 +95,19 @@ class CodexClient:
         if self.process is not None and self.process.poll() is None:
             return
         self.workspace = tempfile.TemporaryDirectory(prefix="vitality-codex-")
-        os.makedirs(config.CODEX_HOME, exist_ok=True)
+        home = self.codex_home or config.CODEX_HOME
+        os.makedirs(home, exist_ok=True)
         from app.codex.azure_config import subprocess_env, write_project_codex_config
         from app.codex.resources import install_managed_skills
 
-        write_project_codex_config(config.CODEX_HOME)
-        install_managed_skills(config.CODEX_HOME)
-        env = subprocess_env(os.environ.copy())
+        if not self.skip_azure_config:
+            write_project_codex_config(home)
+            install_managed_skills(home)
+        env = (
+            dict(self.env_override)
+            if self.env_override is not None
+            else subprocess_env(os.environ.copy())
+        )
         self.process = subprocess.Popen(
             self.command,
             stdin=subprocess.PIPE,
@@ -227,6 +242,9 @@ class CodexClient:
         for line in process.stderr:
             text = line.rstrip()
             if text and not _is_noisy_app_server_stderr(text):
+                key = (self.env_override or {}).get("CUSTOM_OPENAI_API_KEY")
+                if key:
+                    text = text.replace(key, "[REDACTED]")
                 logger.info("codex app-server: %s", text)
 
     def _receive(self, message: dict[str, Any]) -> None:

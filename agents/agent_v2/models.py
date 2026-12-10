@@ -126,6 +126,7 @@ class V2ChatRequest:
     context: dict[str, object] | None = None
     effort: str = "low"
     model: str | None = None
+    custom_api: object | None = None
     trace_id: str | None = None
     user_message_id: str | None = None
     assistant_message_id: str | None = None

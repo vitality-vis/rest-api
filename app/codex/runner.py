@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
+import tempfile
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -14,6 +16,8 @@ from typing import Any, Literal
 from app.chat.events import AgentAction, PapersResult, TextDelta
 from app.chat.run_control import RunControl
 from app.codex.client import CodexClient, get_shared_client
+from app.codex.custom_provider import CustomApiConfig, custom_subprocess_env, write_custom_codex_config
+from app.codex.resources import install_managed_skills
 from app.codex.threads import drop_thread_id, get_thread_id, put_thread_id
 from app.codex.tools import (
     DYNAMIC_TOOLS,
@@ -101,7 +105,37 @@ async def run(request: Any, *, client: CodexClient | None = None) -> AsyncIterat
 async def _run_locked(
     request: Any, *, client: CodexClient | None = None
 ) -> AsyncIterator[object]:
+    custom_api = getattr(request, "custom_api", None)
+    if client is None and isinstance(custom_api, CustomApiConfig):
+        chat_id = str(getattr(request, "chat_id", "") or "")
+        if chat_id:
+            drop_thread_id(getattr(request, "user_id", None), chat_id)
+        with tempfile.TemporaryDirectory(prefix="vitality-codex-byok-") as directory:
+            from pathlib import Path
+
+            home = Path(directory)
+            write_custom_codex_config(home, custom_api)
+            install_managed_skills(home)
+            active = CodexClient(
+                codex_home=directory,
+                env_override=custom_subprocess_env(os.environ.copy(), home, custom_api.api_key),
+                skip_azure_config=True,
+            )
+            try:
+                await active.start()
+                async for event in _run_with_active(request, active, custom_api=custom_api):
+                    yield event
+            finally:
+                await active.close()
+        return
     active = client or await get_shared_client()
+    async for event in _run_with_active(request, active):
+        yield event
+
+
+async def _run_with_active(
+    request: Any, active: CodexClient, *, custom_api: CustomApiConfig | None = None
+) -> AsyncIterator[object]:
     control = request.control if isinstance(request.control, RunControl) else None
     requested_effort = getattr(request, "effort", None)
     normalized_effort = (
@@ -112,7 +146,20 @@ async def _run_locked(
     output: asyncio.Queue[object] = asyncio.Queue()
     candidates: dict[str, dict[str, object]] = {}
     presented_paper_ids: list[str] = []
-    thread_id, resumed = await _open_thread(active, request)
+    if custom_api is None:
+        thread_id, resumed = await _open_thread(active, request)
+    else:
+        started = await active.request(
+            "thread/start",
+            {
+                **_thread_params(active.workspace_path, persist=False),
+                "ephemeral": True,
+                "model": custom_api.model,
+                "modelProvider": "custom",
+            },
+            timeout=30,
+        )
+        thread_id, resumed = str(started["thread"]["id"]), False
     history = list(request.history or [])
     if not resumed and not history and getattr(request, "has_codex_thread", False):
         # A stale mapping caused request preparation to omit history. Recover it
@@ -193,7 +240,7 @@ async def _run_locked(
         completed = True
         # Publish a fresh mapping only after the turn stream completed normally.
         # Failures, cancellation, or generator close leave no empty mapping.
-        if not resumed:
+        if not resumed and custom_api is None:
             chat_id = str(getattr(request, "chat_id", "") or "")
             if chat_id:
                 put_thread_id(getattr(request, "user_id", None), chat_id, thread_id)
