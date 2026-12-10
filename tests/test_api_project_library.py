@@ -52,18 +52,18 @@ def test_permanent_delete_guard_precedes_storage_side_effects(client):
 def test_scoped_import_checks_project_and_adds_membership(client):
     persisted = [{**ASSET, "paper_id": import_item()["paper"]["ID"]}]
     with patch("app.api.user.library.verify_access_token", return_value="user-1"), patch("app.api.user.library.get_project", return_value=PROJECT) as project, patch("app.api.user.library.import_user_papers", return_value=persisted) as imported, patch("app.api.user.library.add_project_paper") as add:
-        response = client.post("/projects/project-1/library/papers/import", headers=auth(), json={"items": [import_item()], "also_save": True})
+        response = client.post("/projects/project-1/library/papers/import", headers=auth(), json={"items": [import_item()]})
     assert response.status_code == 200
     project.assert_called_once_with(user_id="user-1", project_id="project-1")
     imported.assert_called_once()
     assert "is_saved" not in imported.call_args.kwargs
     add.assert_called_once_with(user_id="user-1", project_id="project-1", user_paper_id="asset-1")
 
-def test_import_without_membership_still_requires_owned_project(client):
+def test_import_saves_even_when_legacy_client_disables_also_save(client):
     with patch("app.api.user.library.verify_access_token", return_value="user-1"), patch("app.api.user.library.get_project", return_value=PROJECT) as project, patch("app.api.user.library.import_user_papers", return_value=[ASSET]), patch("app.api.user.library.add_project_paper") as add:
         response = client.post("/projects/project-1/library/papers/import", headers=auth(), json={"items": [import_item()], "also_save": False})
     assert response.status_code == 200
-    project.assert_called_once(); add.assert_not_called()
+    project.assert_called_once(); add.assert_called_once_with(user_id="user-1", project_id="project-1", user_paper_id="asset-1")
 
 
 @pytest.mark.parametrize("file_state", [

@@ -578,9 +578,6 @@ def post_library_papers_import(project_id: str):
     if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
         return jsonify({"error": "items must be an array"}), 400
     items = payload["items"]
-    also_save = payload.get("also_save", True)
-    if not isinstance(also_save, bool):
-        return jsonify({"error": "also_save must be a boolean"}), 400
     if not items or len(items) > MAX_IMPORT_ITEMS:
         return jsonify(
             {"error": f"items must contain between 1 and {MAX_IMPORT_ITEMS} items"}
@@ -619,12 +616,11 @@ def post_library_papers_import(project_id: str):
                 raise UserPapersPersistenceError(
                     "User paper import returned an unexpected row count"
                 )
-            if also_save:
-                _add_memberships(
-                    user_id=user_id,
-                    project_id=str(project["id"]),
-                    papers=persisted,
-                )
+            _add_memberships(
+                user_id=user_id,
+                project_id=str(project["id"]),
+                papers=persisted,
+            )
         except (UserPapersPersistenceError, ProjectPapersPersistenceError) as error:
             current_app.logger.error("Could not import library papers: %s", error)
             return Response("Library is unavailable", status=503, mimetype="text/plain")
